@@ -1,6 +1,6 @@
 const ORIGIN='https://m0ch4771.github.io';
 const UPSTREAM='https://script.google.com/macros/s/AKfycbzsjZcwFF9LlTfvV6yqrb4XllevFyiKuDkCl8KslCFkwTJldxZy8d7x7tDUY5OFTQ-6/exec';
-const ACTIONS=new Set(['login','logout','searchCards','submitRequests','listRequests','updateRequest','recordAcquisition','listPartners','savePartner']);
+const ACTIONS=new Set(['login','logout','getPrices','searchCards','submitRequests','listRequests','updateRequest','recordAcquisition','listPartners','savePartner']);
 function headers(origin){const h={'Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff','Vary':'Origin'};if(origin===ORIGIN){h['Access-Control-Allow-Origin']=ORIGIN;h['Access-Control-Allow-Methods']='POST, OPTIONS';h['Access-Control-Allow-Headers']='Content-Type';h['Access-Control-Max-Age']='600'}return h}
 const reply=(origin,result,status=200)=>new Response(JSON.stringify(result),{status,headers:headers(origin)});
 async function boundedBody(request){if(Number(request.headers.get('Content-Length')||0)>131072)throw Error('size');const reader=request.body?.getReader();if(!reader)return '';let n=0;const chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;if(n>131072){await reader.cancel();throw Error('size')}chunks.push(value)}const b=new Uint8Array(n);let pos=0;for(const x of chunks){b.set(x,pos);pos+=x.byteLength}return new TextDecoder().decode(b)}
