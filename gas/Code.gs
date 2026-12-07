@@ -39,7 +39,7 @@ function login(id,password){
   cache.remove(k);cleanupSessions_();
   const token=Utilities.getUuid()+Utilities.getUuid(),expiresAt=Date.now()+SESSION24_MS;
   P.setProperty(sessionKey_(token),JSON.stringify({id,expiresAt,credential:expected}));
-  return {token,role:id==='admin'?'admin':'partner',name:id==='admin'?'Administrator':partner[1],expiresAt};
+  return {token,role:id==='admin'?'admin':'partner',name:id==='admin'?'Administrator':partner[1],accountId:id,expiresAt};
 }
 function auth_(token,admin=false){
   if(typeof token!=='string'||!/^[-a-f0-9]{72}$/.test(token))throw new Error('Sign in again.');
@@ -87,7 +87,7 @@ function catalogSnapshot_(){
   });
 }
 function catalog_(){return catalogSnapshot_().cards;}
-function publicCatalog_(){const snap=catalogSnapshot_();return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
+function publicCatalog_(){const snap=catalogSnapshot_();try{recordDailyHistory_(snap.cards)}catch(err){console.error('Price history snapshot failed')}return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
 function getPrices_(token,version){
   const u=auth_(token);if(u.admin)throw Error('Partner access required.');
   const snap=catalogSnapshot_();
@@ -96,18 +96,97 @@ function getPrices_(token,version){
   return {version:snap.version,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
 }
 function searchCards(token,query,set,rarity,page){const u=auth_(token);if(u.admin)throw new Error('Partner access required.');const q=String(query||'').slice(0,200).normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean);const all=catalog_();const filtered=all.filter(c=>(!set||c.set===set)&&(!rarity||c.rarity===rarity)&&q.every(x=>[c.name,c.number,c.set,c.rarity].join(' ').normalize('NFKC').toLowerCase().includes(x)));const start=Math.max(0,Math.floor(Number(page)||0))*30;return {total:filtered.length,sets:[...new Set(all.map(c=>c.set))].sort(),rarities:[...new Set(all.map(c=>c.rarity))].sort(),cards:filtered.slice(start,start+30).map(({base,...c})=>({...c,price:price_(base,u.rates)}))};}
-function submitRequests(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qty,max,'ACTIVE',now,now];});return lock_(()=>{const s=sheet_('Requests');s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
-function data_(u){const req=rows_('Requests').filter(r=>u.admin||r[1]===u.id);const acquisitions=rows_('Acquisitions');const partners=u.admin?new Map(rows_('Partners').map(r=>[r[0],r])):null;const catalog=new Map(catalog_().map(c=>[c.id,c]));return req.map(r=>{const a=acquisitions.filter(x=>x[1]===r[0]);const collected=a.reduce((sum,x)=>sum+Number(x[2]),0);const c=catalog.get(r[2]);const partner=partners?.get(r[1]);const current=c&&(u.admin?partner:u)?price_(c.base,u.admin?JSON.parse(partner[3]):u.rates):null;const status=r[6]!=='UNLIMITED'&&collected>=r[6]?'Completed':r[8]==='CANCELLED'?'Cancelled':r[8]==='PAUSED'?'Paused':current===null?'Unavailable':current>r[7]?'Over Budget':'Collecting';return {id:r[0],partner:u.admin?r[1]:undefined,name:r[3],number:r[4],set:r[5],quantity:r[6],max:r[7],current, status,rawStatus:r[8],collected,created:new Date(r[9]).toISOString(),acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};});}
+function submitRequests(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qty,max,'ACTIVE',now,now];});return lock_(()=>{const s=sheet_('Requests');ensureGrid_(s,s.getLastRow()+data.length,11);s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
+function buyCap_(maximum,rates){
+  let best=0;
+  for(let i=0;i<rates.length;i++){
+    let lo=Math.max(1,rates[i].min),hi=Math.min(maximum,i+1<rates.length?rates[i+1].min-1:maximum);
+    while(lo<=hi){const mid=Math.floor((lo+hi)/2);if(price_(mid,rates)<=maximum){best=Math.max(best,mid);lo=mid+1}else hi=mid-1}
+  }
+  return best;
+}
+function data_(u){
+ const req=rows_('Requests').filter(r=>u.admin||r[1]===u.id);
+ if(!req.length)return [];
+ const acqById=new Map();for(const a of rows_('Acquisitions')){if(!acqById.has(a[1]))acqById.set(a[1],[]);acqById.get(a[1]).push(a)}
+ const partners=u.admin?new Map(rows_('Partners').map(r=>[r[0],r])):null;
+ const catalog=new Map(catalog_().map(c=>[c.id,c]));
+ return req.map(r=>{
+  const a=acqById.get(r[0])||[],collected=a.reduce((sum,x)=>sum+Number(x[2]),0),c=catalog.get(r[2]),partner=partners?.get(r[1]);
+  const rates=u.admin?(partner?JSON.parse(partner[3]):null):u.rates;
+  const current=c&&rates?price_(c.base,rates):null;
+  const status=r[6]!=='UNLIMITED'&&collected>=r[6]?'Completed':r[8]==='CANCELLED'?'Cancelled':r[8]==='PAUSED'||u.admin&&partner?.[4]!==true?'Paused':current===null?'Unavailable':current>r[7]?'Over Budget':'Collecting';
+  return {id:r[0],cardId:r[2],partner:u.admin?r[1]:undefined,partnerName:u.admin?(partner?.[1]||r[1]):undefined,name:r[3],number:r[4],set:r[5],image:c?.image||'',rarity:c?.rarity||'',quantity:r[6],max:r[7],current,status,rawStatus:r[8],collected,remaining:r[6]==='UNLIMITED'?'UNLIMITED':Math.max(0,r[6]-collected),base:u.admin?c?.base:undefined,buyCap:u.admin&&rates?buyCap_(r[7],rates):undefined,eligible:u.admin?Boolean(partner?.[4]===true&&r[8]==='ACTIVE'&&(r[6]==='UNLIMITED'||collected<r[6])):undefined,created:new Date(r[9]).toISOString(),acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};
+ });
+}
 function listRequests(token){return data_(auth_(token));}
 function updateRequest(token,id,quantity,max,status){const u=auth_(token);return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qty,posInt_(max),status]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
 function recordAcquisition(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
 function listPartners(token){auth_(token,true);return rows_('Partners').map(r=>({id:r[0],name:r[1],rates:JSON.parse(r[3]),active:r[4]===true}));}
 function savePartner(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin')throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
 
+
+function ensureTable_(name,headers){
+ const db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));let s=db.getSheetByName(name);
+ if(!s){s=db.insertSheet(name);s.getRange(1,1,1,headers.length).setValues([headers]);s.setFrozenRows(1)}
+ return s;
+}
+function ensureGrid_(s,rows,cols){if(rows>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),rows-s.getMaxRows());if(cols>s.getMaxColumns())s.insertColumnsAfter(s.getMaxColumns(),cols-s.getMaxColumns())}
+function partnerOnly_(token){const u=auth_(token);if(u.admin)throw Error('Partner access required.');return u}
+function getFavorites_(token){
+ const u=partnerOnly_(token),s=sheet_('Favorites');if(!s||s.getLastRow()<2)return {accountId:u.id,ids:[]};
+ return {accountId:u.id,ids:s.getRange(2,1,s.getLastRow()-1,4).getValues().filter(x=>x[0]===u.id&&x[2]===true).map(x=>x[1])};
+}
+function setFavorite_(token,id,active){
+ const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000||typeof active!=='boolean')throw Error('Invalid request.');
+ if(active&&!catalog_().some(c=>c.id===id))throw Error('Card unavailable. Refresh the catalog.');
+ return lock_(()=>{const s=ensureTable_('Favorites',['Partner ID','Card ID','Active','Updated']);const rows=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,4).getValues();const i=rows.findIndex(x=>x[0]===u.id&&x[1]===id);if(i>=0)s.getRange(i+2,3,1,2).setValues([[active,new Date()]]);else if(active){ensureGrid_(s,s.getLastRow()+1,4);s.appendRow([u.id,id,true,new Date()])}return true});
+}
+function previewPrices_(token,partnerId,version){
+ auth_(token,true);const p=rows_('Partners').find(r=>r[0]===partnerId);if(!p)throw Error('Request not found.');
+ const snap=catalogSnapshot_(),rates=JSON.parse(p[3]),prices=snap.cards.map(c=>price_(c.base,rates));
+ if(version===snap.version)return {version:snap.version,prices};
+ return {version:snap.version,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
+}
+function day_(){return Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy-MM-dd')}
+function recordDailyHistory_(cards){
+ const day=day_();if(!cards.length||P.getProperty('wholesale_history_day')===day)return;
+ lock_(()=>{
+  if(P.getProperty('wholesale_history_day')===day)return;
+  const s=ensureTable_('PriceHistory',['Card ID']);let col=s.getLastColumn()+1;
+  const headings=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0];const existing=headings.indexOf(day);if(existing>=1)col=existing+1;
+  const ids=s.getLastRow()>1?s.getRange(2,1,s.getLastRow()-1,1).getValues().map(x=>String(x[0])):[];
+  const index=new Map(ids.map((id,i)=>[id,i]));const next=[];const prices=ids.map(()=>['']);
+  for(const c of cards){if(index.has(c.id))prices[index.get(c.id)]=[c.base];else{index.set(c.id,ids.length+next.length);next.push([c.id]);prices.push([c.base])}}
+  ensureGrid_(s,ids.length+next.length+1,col);
+  if(next.length)s.getRange(ids.length+2,1,next.length,1).setValues(next);
+  s.getRange(1,col).setNumberFormat('@').setValue(day);
+  s.getRange(2,col,prices.length,1).setValues(prices);
+  P.setProperty('wholesale_history_day',day);
+ });
+}
+function priceChanges_(token){
+ const u=partnerOnly_(token),catalog=catalog_();try{recordDailyHistory_(catalog)}catch(err){console.error('Price history snapshot failed')}
+ const s=sheet_('PriceHistory'),day=day_();if(!s||s.getLastColumn()<2||s.getLastRow()<2)return {date:null,changes:[]};
+ const headers=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0];let col=-1;for(let i=headers.length-1;i>=1;i--)if(headers[i]&&headers[i]<day){col=i+1;break}
+ if(col<2)return {date:null,changes:[]};
+ const n=s.getLastRow()-1,ids=s.getRange(2,1,n,1).getValues(),vals=s.getRange(2,col,n,1).getValues(),old=new Map(ids.map((x,i)=>[x[0],vals[i][0]]));
+ const changes=catalog.flatMap(c=>{const previous=old.get(c.id);if(!Number.isFinite(previous)||previous<=0)return [];const before=price_(previous,u.rates),now=price_(c.base,u.rates);if(before===now)return [];return [{id:c.id,name:c.name,number:c.number,set:c.set,image:c.image,rarity:c.rarity,before,now,delta:now-before}]});
+ return {date:headers[col-1],changes};
+}
+function cardHistory_(token,id){
+ const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000)throw Error('Invalid request.');
+ const catalog=catalog_(),card=catalog.find(c=>c.id===id);if(!card)throw Error('Card unavailable. Refresh the catalog.');
+ try{recordDailyHistory_(catalog)}catch(err){console.error('Price history snapshot failed')}
+ const s=sheet_('PriceHistory'),day=day_(),points=[];
+ if(s&&s.getLastColumn()>1&&s.getLastRow()>1){const ids=s.getRange(2,1,s.getLastRow()-1,1).getValues().map(r=>r[0]);const i=ids.indexOf(id);if(i>=0){const start=Math.max(2,s.getLastColumn()-29),width=s.getLastColumn()-start+1;const dates=s.getRange(1,start,1,width).getDisplayValues()[0],vals=s.getRange(i+2,start,1,width).getValues()[0];dates.forEach((d,j)=>{if(d&&d<day&&Number.isFinite(vals[j])&&vals[j]>0)points.push({date:d,price:price_(vals[j],u.rates)})})}}
+ points.push({date:day,price:price_(card.base,u.rates)});return {name:card.name,points};
+}
+
 // JSON API for the GitHub Pages client. Only named business operations are exposed.
 function doPost(e){
   const json=(x)=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
-  const allowed={publicCatalog:[publicCatalog_,0],getPrices:[getPrices_,2],login:[login,2],logout:[logout,1],searchCards:[searchCards,5],submitRequests:[submitRequests,2],listRequests:[listRequests,1],updateRequest:[updateRequest,5],recordAcquisition:[recordAcquisition,4],listPartners:[listPartners,1],savePartner:[savePartner,2]};
+  const allowed={publicCatalog:[publicCatalog_,0],getPrices:[getPrices_,2],getFavorites:[getFavorites_,1],setFavorite:[setFavorite_,3],previewPrices:[previewPrices_,3],priceChanges:[priceChanges_,1],cardHistory:[cardHistory_,2],login:[login,2],logout:[logout,1],searchCards:[searchCards,5],submitRequests:[submitRequests,2],listRequests:[listRequests,1],updateRequest:[updateRequest,5],recordAcquisition:[recordAcquisition,4],listPartners:[listPartners,1],savePartner:[savePartner,2]};
   try{
     if(!e?.postData?.contents||e.postData.contents.length>131072)return json({ok:false,error:'Invalid request.'});
     const x=JSON.parse(e.postData.contents);
