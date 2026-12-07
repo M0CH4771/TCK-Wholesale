@@ -19,9 +19,44 @@ function sheet_(name){return SpreadsheetApp.openById(P.getProperty('DATA_ID')).g
 function rows_(name){const s=sheet_(name);return s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,HEADERS[name].length).getValues();}
 function lock_(fn){const l=LockService.getScriptLock();l.waitLock(20000);try{return fn();}finally{l.releaseLock();}}
 function eq_(a,b){a=String(a);b=String(b);let v=a.length^b.length;for(let i=0;i<Math.max(a.length,b.length);i++)v|=(a.charCodeAt(i)||0)^(b.charCodeAt(i)||0);return v===0;}
-function login(id,password){id=String(id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||typeof password!=='string'||password.length>256)throw new Error('Invalid credentials.');const cache=CacheService.getScriptCache();const k='fail:'+id;const n=Number(cache.get(k)||0);if(n>=8)throw new Error('Try again later.');const partner=rows_('Partners').find(r=>r[0]===id&&r[4]===true);const expected=id==='admin'?P.getProperty('ADMIN_HASH'):partner?.[2];if(!expected||!eq_(expected,hash_(id,password))){cache.put(k,String(n+1),900);throw new Error('Invalid credentials.');}cache.remove(k);const token=Utilities.getUuid()+Utilities.getUuid();cache.put('session:'+token,id,21600);return {token,role:id==='admin'?'admin':'partner',name:id==='admin'?'Administrator':partner[1]};}
-function auth_(token,admin=false){if(typeof token!=='string'||!/^[-a-f0-9]{72}$/.test(token))throw new Error('Sign in again.');const id=CacheService.getScriptCache().get('session:'+token);if(!id||admin&&id!=='admin')throw new Error('Sign in again.');if(id==='admin')return {id,admin:true};const r=rows_('Partners').find(x=>x[0]===id&&x[4]===true);if(!r)throw new Error('Account disabled.');return {id,name:r[1],rates:JSON.parse(r[3]),admin:false};}
-function logout(token){if(typeof token==='string')CacheService.getScriptCache().remove('session:'+token);}
+const SESSION24_PREFIX='wholesale_session_v2:';
+const SESSION24_MS=24*60*60*1000;
+function sessionKey_(token){return SESSION24_PREFIX+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,token))}
+function cleanupSessions_(){
+  const now=Date.now();if(now-Number(P.getProperty('wholesale_session_gc')||0)<3600000)return;
+  const all=P.getProperties();
+  Object.keys(all).filter(k=>k.startsWith(SESSION24_PREFIX)).forEach(k=>{try{const r=JSON.parse(all[k]);if(!r.expiresAt||r.expiresAt<=now)P.deleteProperty(k)}catch{P.deleteProperty(k)}});
+  P.setProperty('wholesale_session_gc',String(now))
+}
+function login(id,password){
+  id=String(id||'').trim().toLowerCase();
+  if(!/^[a-z0-9_-]{1,40}$/.test(id)||typeof password!=='string'||password.length>256)throw new Error('Invalid credentials.');
+  const cache=CacheService.getScriptCache(),k='fail:'+id,n=Number(cache.get(k)||0);
+  if(n>=8)throw new Error('Try again later.');
+  const partner=rows_('Partners').find(r=>r[0]===id&&r[4]===true);
+  const expected=id==='admin'?P.getProperty('ADMIN_HASH'):partner?.[2];
+  if(!expected||!eq_(expected,hash_(id,password))){cache.put(k,String(n+1),900);throw new Error('Invalid credentials.')}
+  cache.remove(k);cleanupSessions_();
+  const token=Utilities.getUuid()+Utilities.getUuid(),expiresAt=Date.now()+SESSION24_MS;
+  P.setProperty(sessionKey_(token),JSON.stringify({id,expiresAt,credential:expected}));
+  return {token,role:id==='admin'?'admin':'partner',name:id==='admin'?'Administrator':partner[1],expiresAt};
+}
+function auth_(token,admin=false){
+  if(typeof token!=='string'||!/^[-a-f0-9]{72}$/.test(token))throw new Error('Sign in again.');
+  const key=sessionKey_(token),raw=P.getProperty(key);let record=null,id=null;
+  if(raw){try{record=JSON.parse(raw)}catch{}if(!record?.id||!record.expiresAt||record.expiresAt<=Date.now()){P.deleteProperty(key);throw new Error('Sign in again.')}id=record.id}
+  else {id=CacheService.getScriptCache().get('session:'+token)} // Existing pre-update sessions retain their original expiry.
+  if(!id||admin&&id!=='admin')throw new Error('Sign in again.');
+  if(id==='admin'){
+    if(record&&!eq_(record.credential,P.getProperty('ADMIN_HASH'))){P.deleteProperty(key);throw new Error('Sign in again.')}
+    return {id,admin:true};
+  }
+  const r=rows_('Partners').find(x=>x[0]===id&&x[4]===true);
+  if(!r){if(record)P.deleteProperty(key);throw new Error('Account disabled.')}
+  if(record&&!eq_(record.credential,r[2])){P.deleteProperty(key);throw new Error('Sign in again.')}
+  return {id,name:r[1],rates:JSON.parse(r[3]),admin:false};
+}
+function logout(token){if(typeof token==='string'&&/^[-a-f0-9]{72}$/.test(token)){P.deleteProperty(sessionKey_(token));CacheService.getScriptCache().remove('session:'+token)}}
 function safe_(v){const s=String(v??'');return /^[=+\-@]/.test(s)?"'"+s:s;}
 function posInt_(v,max=100000000){const n=Number(v);if(!Number.isSafeInteger(n)||n<1||n>max)throw new Error('Enter a valid positive integer.');return n;}
 function rates_(v){if(!Array.isArray(v)||!v.length||v.length>20)throw new Error('At least one rate is required.');const a=v.map(x=>({min:Number(x.min),pct:Number(x.pct)}));if(a[0].min!==0||a.some((x,i)=>!Number.isSafeInteger(x.min)||x.min<0||!Number.isFinite(x.pct)||x.pct<0||x.pct>1000||i&&x.min<=a[i-1].min))throw new Error('Rates must begin at 0 with increasing minimum prices and 0–1000% markup.');return a;}
