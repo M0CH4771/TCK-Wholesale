@@ -14,18 +14,27 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Download public metadata only
         shell: bash
+        env:
+          GAS_URL: ${{ secrets.GAS_URL }}
+          CATALOG_KEY: ${{ secrets.CATALOG_KEY }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --location --max-time 75 \
+          if [ -z "${GAS_URL}" ] || [ -z "${CATALOG_KEY}" ]; then
+            echo 'Repository secrets GAS_URL and CATALOG_KEY are required.' >&2
+            exit 1
+          fi
+          jq -n --arg key "$CATALOG_KEY" '{action:"publicCatalog",args:[],key:$key}' > /tmp/tck-request.json
+          curl --fail --silent --show-error --location --max-time 240 \
             -H 'Content-Type: application/json' \
-            --data '{"action":"publicCatalog","args":[]}' \
-            'https://script.google.com/macros/s/AKfycbzsjZcwFF9LlTfvV6yqrb4XllevFyiKuDkCl8KslCFkwTJldxZy8d7x7tDUY5OFTQ-6/exec' \
+            --data-binary @/tmp/tck-request.json \
+            "$GAS_URL" \
             -o /tmp/tck-public-catalog.json
+          rm -f /tmp/tck-request.json
           python3 - <<'PY'
           import json
           from pathlib import Path
