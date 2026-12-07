@@ -35,3 +35,20 @@ function updateRequest(token,id,quantity,max,status){const u=auth_(token);return
 function recordAcquisition(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
 function listPartners(token){auth_(token,true);return rows_('Partners').map(r=>({id:r[0],name:r[1],rates:JSON.parse(r[3]),active:r[4]===true}));}
 function savePartner(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin')throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
+
+// JSON API for the GitHub Pages client. Only named business operations are exposed.
+function doPost(e){
+  const json=(x)=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
+  const allowed={login:[login,2],logout:[logout,1],searchCards:[searchCards,5],submitRequests:[submitRequests,2],listRequests:[listRequests,1],updateRequest:[updateRequest,5],recordAcquisition:[recordAcquisition,4],listPartners:[listPartners,1],savePartner:[savePartner,2]};
+  try{
+    if(!e?.postData?.contents||e.postData.contents.length>131072)return json({ok:false,error:'Invalid request.'});
+    const x=JSON.parse(e.postData.contents);
+    if(!x||typeof x.action!=='string'||!Object.prototype.hasOwnProperty.call(allowed,x.action)||!Array.isArray(x.args)||x.args.length!==allowed[x.action][1])return json({ok:false,error:'Invalid request.'});
+    const result=allowed[x.action][0].apply(null,x.args);
+    return json({ok:true,result:result===undefined?null:result});
+  }catch(err){
+    const msg=String(err?.message||'Request failed.');
+    const publicErrors=new Set(['Invalid credentials.','Try again later.','Sign in again.','Account disabled.','Enter a valid positive integer.','At least one rate is required.','Rates must begin at 0 with increasing minimum prices and 0–1000% markup.','Partner access required.','Invalid request.','Card unavailable. Refresh the catalog.','Request not found.','Request is closed.','Quantity cannot be below collected quantity.','Invalid status.','Request is not active.','Quantity exceeds request.','Price exceeds maximum.','Invalid partner ID.','Enter partner name.','Password must have at least 8 characters.','Password too long.']);
+    return json({ok:false,error:publicErrors.has(msg)?msg:'Request failed. Please try again.'});
+  }
+}
