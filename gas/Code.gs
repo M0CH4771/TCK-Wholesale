@@ -26,7 +26,40 @@ function safe_(v){const s=String(v??'');return /^[=+\-@]/.test(s)?"'"+s:s;}
 function posInt_(v,max=100000000){const n=Number(v);if(!Number.isSafeInteger(n)||n<1||n>max)throw new Error('Enter a valid positive integer.');return n;}
 function rates_(v){if(!Array.isArray(v)||!v.length||v.length>20)throw new Error('At least one rate is required.');const a=v.map(x=>({min:Number(x.min),pct:Number(x.pct)}));if(a[0].min!==0||a.some((x,i)=>!Number.isSafeInteger(x.min)||x.min<0||!Number.isFinite(x.pct)||x.pct<0||x.pct>1000||i&&x.min<=a[i-1].min))throw new Error('Rates must begin at 0 with increasing minimum prices and 0–1000% markup.');return a;}
 function price_(base,rates){let rate=rates[0].pct;for(const r of rates)if(base>=r.min)rate=r.pct;const p=base*(1+rate/100);const unit=p>=10000?1000:p>=1000?100:p>=100?10:1;const rounded=Math.ceil((p-1e-8)/unit)*unit;const next=rounded>=10000?1000:rounded>=1000?100:rounded>=100?10:1;return Math.ceil(rounded/next)*next;}
-function catalog_(){const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName('素体');if(s.getLastRow()<2)return [];const values=s.getRange(2,1,s.getLastRow()-1,15).getDisplayValues();const seen=new Set();return values.flatMap(r=>{const raw=r[9].trim();if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];const base=Number(raw.replace(/[¥￥,\s]/g,''));if(!r[7]||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(r[14]))return [];const id=JSON.stringify([r[7],r[1],r[3],r[14]]);if(seen.has(id))return [];seen.add(id);return [{id,name:r[7],number:r[1],set:r[3],rarity:r[0],image:r[14],base}];});}
+function readCatalog_(){const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName('素体');if(s.getLastRow()<2)return [];const values=s.getRange(2,1,s.getLastRow()-1,15).getDisplayValues();const seen=new Set();return values.flatMap(r=>{const raw=r[9].trim();if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];const base=Number(raw.replace(/[¥￥,\s]/g,''));if(!r[7]||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(r[14]))return [];const id=JSON.stringify([r[7],r[1],r[3],r[14]]);if(seen.has(id))return [];seen.add(id);return [{id,name:r[7],number:r[1],set:r[3],rarity:r[0],image:r[14],base}];});}
+
+function catalogSnapshot_(){
+  const cache=CacheService.getScriptCache(), manifestKey='wholesale_catalog_v2';
+  function cached(){
+    const raw=cache.get(manifestKey);if(!raw)return null;
+    try{
+      const m=JSON.parse(raw),keys=Array.from({length:m.parts},(_,i)=>m.prefix+i),data=cache.getAll(keys);
+      if(keys.some(k=>!data[k]))return null;
+      return {version:m.version,cards:keys.flatMap(k=>JSON.parse(data[k]))};
+    }catch{return null;}
+  }
+  const hit=cached();if(hit)return hit;
+  return lock_(()=>{
+    const second=cached();if(second)return second;
+    const cards=readCatalog_().sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+    const version=Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.rarity]))));
+    const prefix='wcat:'+Utilities.getUuid()+':', parts=[];let items=[],size=2;
+    for(const card of cards){const len=JSON.stringify(card).length+1;if(items.length&&size+len>20000){parts.push(JSON.stringify(items));items=[];size=2}items.push(card);size+=len}
+    if(items.length)parts.push(JSON.stringify(items));
+    const payload={};parts.forEach((part,i)=>payload[prefix+i]=part);
+    try{if(parts.length)cache.putAll(payload,120);cache.put(manifestKey,JSON.stringify({prefix,parts:parts.length,version}),120)}catch{}
+    return {version,cards};
+  });
+}
+function catalog_(){return catalogSnapshot_().cards;}
+function publicCatalog_(){const snap=catalogSnapshot_();return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
+function getPrices_(token,version){
+  const u=auth_(token);if(u.admin)throw Error('Partner access required.');
+  const snap=catalogSnapshot_();
+  const prices=snap.cards.map(c=>price_(c.base,u.rates));
+  if(version===snap.version)return {version:snap.version,prices};
+  return {version:snap.version,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
+}
 function searchCards(token,query,set,rarity,page){const u=auth_(token);if(u.admin)throw new Error('Partner access required.');const q=String(query||'').slice(0,200).normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean);const all=catalog_();const filtered=all.filter(c=>(!set||c.set===set)&&(!rarity||c.rarity===rarity)&&q.every(x=>[c.name,c.number,c.set,c.rarity].join(' ').normalize('NFKC').toLowerCase().includes(x)));const start=Math.max(0,Math.floor(Number(page)||0))*30;return {total:filtered.length,sets:[...new Set(all.map(c=>c.set))].sort(),rarities:[...new Set(all.map(c=>c.rarity))].sort(),cards:filtered.slice(start,start+30).map(({base,...c})=>({...c,price:price_(base,u.rates)}))};}
 function submitRequests(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qty,max,'ACTIVE',now,now];});return lock_(()=>{const s=sheet_('Requests');s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
 function data_(u){const req=rows_('Requests').filter(r=>u.admin||r[1]===u.id);const acquisitions=rows_('Acquisitions');const partners=u.admin?new Map(rows_('Partners').map(r=>[r[0],r])):null;const catalog=new Map(catalog_().map(c=>[c.id,c]));return req.map(r=>{const a=acquisitions.filter(x=>x[1]===r[0]);const collected=a.reduce((sum,x)=>sum+Number(x[2]),0);const c=catalog.get(r[2]);const partner=partners?.get(r[1]);const current=c&&(u.admin?partner:u)?price_(c.base,u.admin?JSON.parse(partner[3]):u.rates):null;const status=r[6]!=='UNLIMITED'&&collected>=r[6]?'Completed':r[8]==='CANCELLED'?'Cancelled':r[8]==='PAUSED'?'Paused':current===null?'Unavailable':current>r[7]?'Over Budget':'Collecting';return {id:r[0],partner:u.admin?r[1]:undefined,name:r[3],number:r[4],set:r[5],quantity:r[6],max:r[7],current, status,rawStatus:r[8],collected,created:new Date(r[9]).toISOString(),acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};});}
@@ -39,7 +72,7 @@ function savePartner(token,input){auth_(token,true);const id=String(input.id||''
 // JSON API for the GitHub Pages client. Only named business operations are exposed.
 function doPost(e){
   const json=(x)=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
-  const allowed={login:[login,2],logout:[logout,1],searchCards:[searchCards,5],submitRequests:[submitRequests,2],listRequests:[listRequests,1],updateRequest:[updateRequest,5],recordAcquisition:[recordAcquisition,4],listPartners:[listPartners,1],savePartner:[savePartner,2]};
+  const allowed={publicCatalog:[publicCatalog_,0],getPrices:[getPrices_,2],login:[login,2],logout:[logout,1],searchCards:[searchCards,5],submitRequests:[submitRequests,2],listRequests:[listRequests,1],updateRequest:[updateRequest,5],recordAcquisition:[recordAcquisition,4],listPartners:[listPartners,1],savePartner:[savePartner,2]};
   try{
     if(!e?.postData?.contents||e.postData.contents.length>131072)return json({ok:false,error:'Invalid request.'});
     const x=JSON.parse(e.postData.contents);
