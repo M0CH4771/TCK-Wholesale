@@ -7,8 +7,8 @@ let catalogView='tiles';try{if(localStorage.getItem('tck-wholesale-catalog-view'
 function applyCatalogView(mode){catalogView=mode==='list'?'list':'tiles';try{localStorage.setItem('tck-wholesale-catalog-view',catalogView)}catch{}const cards=$('cards');if(cards)cards.classList.toggle('list-mode',catalogView==='list');for(const id of ['tileView','listView']){const b=$(id);if(b){const selected=(id==='listView')===(catalogView==='list');b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',String(selected))}}}
 
 const SESSION_KEY='tck-wholesale-session-v1';
-const SESSION_TTL=6*60*60*1000;
-function storeSession(s){try{sessionStorage.setItem(SESSION_KEY,JSON.stringify({token:s.token,role:s.role,name:s.name,expiresAt:Date.now()+SESSION_TTL}))}catch{}}
+const SESSION_TTL=24*60*60*1000;
+function storeSession(s){try{sessionStorage.setItem(SESSION_KEY,JSON.stringify({token:s.token,role:s.role,name:s.name,expiresAt:Number(s.expiresAt)||Date.now()+SESSION_TTL}))}catch{}}
 function storedSession(){try{const raw=sessionStorage.getItem(SESSION_KEY);if(!raw)return null;const s=JSON.parse(raw);if(s&&typeof s.token==='string'&&/^[-a-f0-9]{72}$/.test(s.token)&&['admin','partner'].includes(s.role)&&typeof s.name==='string'&&Number.isFinite(s.expiresAt)&&s.expiresAt>Date.now())return s;sessionStorage.removeItem(SESSION_KEY)}catch{}return null}
 function forgetSession(){try{sessionStorage.removeItem(SESSION_KEY)}catch{}}
 function resetSession(){forgetSession();session=null;catalogItems=null;catalogVersion=null;priceFetchedAt=0;cart.clear();page=0;filters={q:'',set:'',rarity:''};activeView='';document.documentElement.lang='en';$('identity').textContent='';$('app').classList.add('hidden');$('view').innerHTML='';$('login').classList.remove('hidden');$('password').value=''}
@@ -66,7 +66,7 @@ function toast(msg){$('toast').textContent=msg;$('toast').classList.remove('hidd
 function guard(fn){if(busy)return;busy=true;Promise.resolve().then(fn).catch(e=>toast(errorLabel(e.message))).finally(()=>busy=false)}
 function notice(){return '<details class="notice"><summary><strong>Sourcing & pricing</strong><span class="notice-short">Prices may change daily. Small requests may take longer.</span></summary><p>Your maximum unit price is the highest price you authorize us to source at. Larger requests allow us to strengthen our buyback offers and source cards more efficiently. Small requests may take longer to fulfill. Availability and fulfillment are not guaranteed. Choose Unlimited for continuous sourcing within your maximum price until you pause or cancel.</p></details>'}
 async function enterSession(s,remember){
-  session={token:s.token,role:s.role,name:s.name};
+  session={token:s.token,role:s.role,name:s.name,expiresAt:s.expiresAt};
   if(remember)storeSession(session);
   document.documentElement.lang=session.role==='admin'?'ja':'en';$('password').value='';$('login').classList.add('hidden');$('app').classList.remove('hidden');
   $('identity').innerHTML=esc(ja(session.name,'管理者'))+' <button id="signout" class="secondary">'+ja('Sign out','ログアウト')+'</button>';
