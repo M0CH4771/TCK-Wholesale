@@ -203,7 +203,7 @@ function cardHistory_(token,id){
  const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000)throw Error('Invalid request.');
  const snap=catalogSnapshot_(),card=snap.cards.find(c=>c.id===id);if(!card)throw Error('Card unavailable. Refresh the catalog.');
  const s=sheet_('PriceHistory'),day=snap.slot,points=[];
- if(s&&s.getLastColumn()>1&&s.getLastRow()>1){const ids=s.getRange(2,1,s.getLastRow()-1,1).getValues().map(r=>r[0]);const i=ids.indexOf(id);if(i>=0){const start=Math.max(2,s.getLastColumn()-59),width=s.getLastColumn()-start+1;const dates=s.getRange(1,start,1,width).getDisplayValues()[0],vals=s.getRange(i+2,start,1,width).getValues()[0];dates.forEach((d,j)=>{if(d&&d<day&&Number.isFinite(vals[j])&&vals[j]>0)points.push({date:d,price:price_(vals[j],u.rates)})})}}
+ if(s&&s.getLastColumn()>1&&s.getLastRow()>1){const ids=s.getRange(2,1,s.getLastRow()-1,1).getValues().map(r=>r[0]);const i=ids.indexOf(id);if(i>=0){const start=Math.max(2,s.getLastColumn()-731),width=s.getLastColumn()-start+1;const dates=s.getRange(1,start,1,width).getDisplayValues()[0],vals=s.getRange(i+2,start,1,width).getValues()[0];dates.forEach((d,j)=>{if(d&&d<day&&Number.isFinite(vals[j])&&vals[j]>0)points.push({date:d,price:price_(vals[j],u.rates)})})}}
  points.push({date:day,price:price_(card.base,u.rates)});return {name:card.name,points};
 }
 
