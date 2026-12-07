@@ -64,36 +64,61 @@ function price_(base,rates){let rate=rates[0].pct;for(const r of rates)if(base>=
 function readCatalog_(){const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName('素体');if(s.getLastRow()<2)return [];const values=s.getRange(2,1,s.getLastRow()-1,15).getDisplayValues();const seen=new Set();return values.flatMap(r=>{const raw=r[9].trim();if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];const base=Number(raw.replace(/[¥￥,\s]/g,''));if(!r[7]||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(r[14]))return [];const id=JSON.stringify([r[7],r[1],r[3],r[14]]);if(seen.has(id))return [];seen.add(id);return [{id,name:r[7],number:r[1],set:r[3],rarity:r[0],image:r[14],base}];});}
 
 function catalogSnapshot_(){
-  const cache=CacheService.getScriptCache(), manifestKey='wholesale_catalog_v2';
+  const cache=CacheService.getScriptCache(), manifestKey='wholesale_catalog_v3', target=slot_();
   function cached(){
     const raw=cache.get(manifestKey);if(!raw)return null;
     try{
-      const m=JSON.parse(raw),keys=Array.from({length:m.parts},(_,i)=>m.prefix+i),data=cache.getAll(keys);
+      const m=JSON.parse(raw);if(m.slot!==target)return null;
+      const keys=Array.from({length:m.parts},(_,i)=>m.prefix+i),data=cache.getAll(keys);
       if(keys.some(k=>!data[k]))return null;
-      return {version:m.version,cards:keys.flatMap(k=>JSON.parse(data[k]))};
+      return {version:m.version,slot:m.slot,cards:keys.flatMap(k=>JSON.parse(data[k]))};
     }catch{return null;}
   }
   const hit=cached();if(hit)return hit;
   return lock_(()=>{
     const second=cached();if(second)return second;
-    const cards=readCatalog_().sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
-    const version=Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.rarity]))));
-    const prefix='wcat:'+Utilities.getUuid()+':', parts=[];let items=[],size=2;
-    for(const card of cards){const len=JSON.stringify(card).length+1;if(items.length&&size+len>20000){parts.push(JSON.stringify(items));items=[];size=2}items.push(card);size+=len}
+    const s=ensureTable_('CatalogSnapshot',['Card ID','Rarity','Base JPY']);
+    let snap=null;
+    const oldRows=s.getLastRow();
+    if(oldRows>2){
+      const data=s.getRange(2,1,oldRows-1,3).getValues();
+      const [slot,version]=data.shift();
+      const cards=data.filter(r=>r[0]&&Number.isFinite(r[2])&&r[2]>0).map(([id,rarity,base])=>{const [name,number,set,image]=JSON.parse(id);return {id,name,number,set,rarity,image,base}});
+      if(typeof slot==='string'&&typeof version==='string'&&cards.length)snap={slot,version,cards};
+    }
+    if(!snap||snap.slot!==target){
+      try{
+        const cards=readCatalog_().sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+        if(!cards.length)throw Error('Catalog empty');
+        const version=Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.rarity]))));
+        const values=[[target,version,''],...cards.map(c=>[c.id,c.rarity,c.base])];
+        while(values.length<oldRows-1)values.push(['','','']);
+        ensureGrid_(s,values.length+1,3);
+        s.getRange(2,1,1,2).setNumberFormat('@');
+        s.getRange(2,1,values.length,3).setValues(values);
+        SpreadsheetApp.flush();
+        snap={version,slot:target,cards};
+      }catch(err){if(!snap)throw err;console.error('Scheduled catalog refresh failed; keeping previous snapshot')}
+    }
+    try{recordSnapshot_(snap.cards,snap.slot)}catch(err){console.error('Price history snapshot failed')}
+    const prefix='wcat:'+Utilities.getUuid()+':',parts=[];let items=[],size=2;
+    for(const card of snap.cards){const len=JSON.stringify(card).length+1;if(items.length&&size+len>20000){parts.push(JSON.stringify(items));items=[];size=2}items.push(card);size+=len}
     if(items.length)parts.push(JSON.stringify(items));
     const payload={};parts.forEach((part,i)=>payload[prefix+i]=part);
-    try{if(parts.length)cache.putAll(payload,120);cache.put(manifestKey,JSON.stringify({prefix,parts:parts.length,version}),120)}catch{}
-    return {version,cards};
+    try{if(parts.length)cache.putAll(payload,21600);if(snap.slot===target&&P.getProperty('wholesale_history_slot')===target)cache.put(manifestKey,JSON.stringify({prefix,parts:parts.length,version:snap.version,slot:snap.slot}),21600)}catch{}
+    return snap;
   });
 }
+
 function catalog_(){return catalogSnapshot_().cards;}
-function publicCatalog_(){const snap=catalogSnapshot_();try{recordDailyHistory_(snap.cards)}catch(err){console.error('Price history snapshot failed')}return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
+function publicCatalog_(){const snap=catalogSnapshot_();return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
+
 function getPrices_(token,version){
   const u=auth_(token);if(u.admin)throw Error('Partner access required.');
   const snap=catalogSnapshot_();
   const prices=snap.cards.map(c=>price_(c.base,u.rates));
-  if(version===snap.version)return {version:snap.version,prices};
-  return {version:snap.version,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
+  if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
+  return {version:snap.version,slot:snap.slot,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
 }
 function searchCards(token,query,set,rarity,page){const u=auth_(token);if(u.admin)throw new Error('Partner access required.');const q=String(query||'').slice(0,200).normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean);const all=catalog_();const filtered=all.filter(c=>(!set||c.set===set)&&(!rarity||c.rarity===rarity)&&q.every(x=>[c.name,c.number,c.set,c.rarity].join(' ').normalize('NFKC').toLowerCase().includes(x)));const start=Math.max(0,Math.floor(Number(page)||0))*30;return {total:filtered.length,sets:[...new Set(all.map(c=>c.set))].sort(),rarities:[...new Set(all.map(c=>c.rarity))].sort(),cards:filtered.slice(start,start+30).map(({base,...c})=>({...c,price:price_(base,u.rates)}))};}
 function submitRequests(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qty,max,'ACTIVE',now,now];});return lock_(()=>{const s=sheet_('Requests');ensureGrid_(s,s.getLastRow()+data.length,11);s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
@@ -145,29 +170,29 @@ function setFavorite_(token,id,active){
 function previewPrices_(token,partnerId,version){
  auth_(token,true);const p=rows_('Partners').find(r=>r[0]===partnerId);if(!p)throw Error('Request not found.');
  const snap=catalogSnapshot_(),rates=JSON.parse(p[3]),prices=snap.cards.map(c=>price_(c.base,rates));
- if(version===snap.version)return {version:snap.version,prices};
- return {version:snap.version,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
+ if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
+ return {version:snap.version,slot:snap.slot,rows:snap.cards.map((c,i)=>[c.id,c.rarity,prices[i]])};
 }
-function day_(){return Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy-MM-dd')}
-function recordDailyHistory_(cards){
- const day=day_();if(!cards.length||P.getProperty('wholesale_history_day')===day)return;
- lock_(()=>{
-  if(P.getProperty('wholesale_history_day')===day)return;
-  const s=ensureTable_('PriceHistory',['Card ID']);let col=s.getLastColumn()+1;
-  const headings=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0];const existing=headings.indexOf(day);if(existing>=1)col=existing+1;
-  const ids=s.getLastRow()>1?s.getRange(2,1,s.getLastRow()-1,1).getValues().map(x=>String(x[0])):[];
-  const index=new Map(ids.map((id,i)=>[id,i]));const next=[];const prices=ids.map(()=>['']);
-  for(const c of cards){if(index.has(c.id))prices[index.get(c.id)]=[c.base];else{index.set(c.id,ids.length+next.length);next.push([c.id]);prices.push([c.base])}}
-  ensureGrid_(s,ids.length+next.length+1,col);
-  if(next.length)s.getRange(ids.length+2,1,next.length,1).setValues(next);
-  s.getRange(1,col).setNumberFormat('@').setValue(day);
-  s.getRange(2,col,prices.length,1).setValues(prices);
-  P.setProperty('wholesale_history_day',day);
- });
+function slot_(now=new Date()){const day=Utilities.formatDate(now,'Asia/Tokyo','yyyy-MM-dd'),hour=Number(Utilities.formatDate(now,'Asia/Tokyo','HH'));return day+(hour<12?' 00:00':' 12:00')}
+
+function recordSnapshot_(cards,slot){
+ if(!cards.length||P.getProperty('wholesale_history_slot')===slot)return;
+ const s=ensureTable_('PriceHistory',['Card ID']);let col=s.getLastColumn()+1;
+ const headings=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0];const existing=headings.indexOf(slot);if(existing>=1)col=existing+1;
+ const ids=s.getLastRow()>1?s.getRange(2,1,s.getLastRow()-1,1).getValues().map(x=>String(x[0])):[];
+ const index=new Map(ids.map((id,i)=>[id,i]));const next=[];const prices=ids.map(()=>['']);
+ for(const c of cards){if(index.has(c.id))prices[index.get(c.id)]=[c.base];else{index.set(c.id,ids.length+next.length);next.push([c.id]);prices.push([c.base])}}
+ ensureGrid_(s,ids.length+next.length+1,col);
+ if(next.length)s.getRange(ids.length+2,1,next.length,1).setValues(next);
+ s.getRange(1,col).setNumberFormat('@').setValue(slot);
+ s.getRange(2,col,prices.length,1).setValues(prices);
+ SpreadsheetApp.flush();
+ P.setProperty('wholesale_history_slot',slot);
 }
+
 function priceChanges_(token){
- const u=partnerOnly_(token),catalog=catalog_();try{recordDailyHistory_(catalog)}catch(err){console.error('Price history snapshot failed')}
- const s=sheet_('PriceHistory'),day=day_();if(!s||s.getLastColumn()<2||s.getLastRow()<2)return {date:null,changes:[]};
+ const u=partnerOnly_(token),snap=catalogSnapshot_(),catalog=snap.cards;
+ const s=sheet_('PriceHistory'),day=snap.slot;if(!s||s.getLastColumn()<2||s.getLastRow()<2)return {date:null,changes:[]};
  const headers=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0];let col=-1;for(let i=headers.length-1;i>=1;i--)if(headers[i]&&headers[i]<day){col=i+1;break}
  if(col<2)return {date:null,changes:[]};
  const n=s.getLastRow()-1,ids=s.getRange(2,1,n,1).getValues(),vals=s.getRange(2,col,n,1).getValues(),old=new Map(ids.map((x,i)=>[x[0],vals[i][0]]));
@@ -176,10 +201,9 @@ function priceChanges_(token){
 }
 function cardHistory_(token,id){
  const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000)throw Error('Invalid request.');
- const catalog=catalog_(),card=catalog.find(c=>c.id===id);if(!card)throw Error('Card unavailable. Refresh the catalog.');
- try{recordDailyHistory_(catalog)}catch(err){console.error('Price history snapshot failed')}
- const s=sheet_('PriceHistory'),day=day_(),points=[];
- if(s&&s.getLastColumn()>1&&s.getLastRow()>1){const ids=s.getRange(2,1,s.getLastRow()-1,1).getValues().map(r=>r[0]);const i=ids.indexOf(id);if(i>=0){const start=Math.max(2,s.getLastColumn()-29),width=s.getLastColumn()-start+1;const dates=s.getRange(1,start,1,width).getDisplayValues()[0],vals=s.getRange(i+2,start,1,width).getValues()[0];dates.forEach((d,j)=>{if(d&&d<day&&Number.isFinite(vals[j])&&vals[j]>0)points.push({date:d,price:price_(vals[j],u.rates)})})}}
+ const snap=catalogSnapshot_(),card=snap.cards.find(c=>c.id===id);if(!card)throw Error('Card unavailable. Refresh the catalog.');
+ const s=sheet_('PriceHistory'),day=snap.slot,points=[];
+ if(s&&s.getLastColumn()>1&&s.getLastRow()>1){const ids=s.getRange(2,1,s.getLastRow()-1,1).getValues().map(r=>r[0]);const i=ids.indexOf(id);if(i>=0){const start=Math.max(2,s.getLastColumn()-59),width=s.getLastColumn()-start+1;const dates=s.getRange(1,start,1,width).getDisplayValues()[0],vals=s.getRange(i+2,start,1,width).getValues()[0];dates.forEach((d,j)=>{if(d&&d<day&&Number.isFinite(vals[j])&&vals[j]>0)points.push({date:d,price:price_(vals[j],u.rates)})})}}
  points.push({date:day,price:price_(card.base,u.rates)});return {name:card.name,points};
 }
 
