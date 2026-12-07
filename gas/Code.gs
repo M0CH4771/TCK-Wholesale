@@ -5,7 +5,7 @@ const HEADERS = {Partners:['ID','Name','Password hash','Rates JSON','Active'], R
 // Run once from the editor after adding ADMIN_PASSWORD in Script properties.
 function setup_() {
   if (P.getProperty('DATA_ID')) throw new Error('Already initialized.');
-  const pass=P.getProperty('ADMIN_PASSWORD'); if (!pass || pass.length<16) throw new Error('Set ADMIN_PASSWORD (16+ characters) first.');
+  const pass=P.getProperty('ADMIN_PASSWORD'); if (!pass || pass.length<12) throw new Error('Set ADMIN_PASSWORD (12+ characters) first.');
   const db=SpreadsheetApp.create('TCK Wholesale — Private Operations');
   P.setProperty('PEPPER', Utilities.getUuid()+Utilities.getUuid());
   P.setProperty('ADMIN_HASH', hash_('admin',pass));
