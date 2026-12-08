@@ -19,6 +19,10 @@ const MANIFEST_KEY = 'wholesale_catalog_v4', BACKOFF_KEY = 'wholesale_catalog_ba
 const MIN_CATALOG_RATIO = 0.9;   // refuse a refresh that loses more than 10% of the cards
 const REFRESH_BACKOFF_SEC = 300; // wait 5 minutes before retrying a failed/refused refresh
 let REQUEST_IP = '';             // set by doPost from the Worker (trusted only after the API key check)
+let EXPORT_PENDING = false;      // set when requests, acquisitions, partner rates or base prices change
+// Collection list: written to 「集荷リスト」 here and, when Script property EXPORT_ID is set, to 「卸依頼（自動）」 in that spreadsheet.
+const COLLECTION_SHEET = '集荷リスト', EXPORT_SHEET = '卸依頼（自動）';
+const COLLECTION_HEADERS = ['カードID','カード名','型番','セット','レアリティ','必要枚数','無制限の依頼','買取上限（円）','元価格（円）','依頼した取引先','画像URL'];
 
 // Run once from the editor after adding ADMIN_PASSWORD in Script properties.
 function setup_() {
@@ -165,7 +169,7 @@ function refreshSnapshot_(cache,target,force){
       try{recordHistory_(snap,next)}catch(err){console.error('Price history update failed: '+err)}
       writeSnapshotSheet_(s,next);
       P.deleteProperty('wholesale_catalog_error');cache.remove(BACKOFF_KEY);
-      snap=next;
+      snap=next;EXPORT_PENDING=true;
     }catch(err){
       const message=String(err?.message||err);
       P.setProperty('wholesale_catalog_error',JSON.stringify({at:new Date().toISOString(),slot:target,message:message.slice(0,300)}));
@@ -220,12 +224,12 @@ function getPrices_(token,version){
   if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
   return {version:snap.version,slot:snap.slot,rows:catalogRows_(snap,prices)};
 }
-function catalogStatus_(token){auth_(token,true);return status_(catalogSnapshot_());}
+function catalogStatus_(token){auth_(token,true);if(!P.getProperty('wholesale_export_at'))EXPORT_PENDING=true;return status_(catalogSnapshot_());}
 function refreshCatalog_(token){auth_(token,true);const cache=CacheService.getScriptCache(),target=slot_();return status_(lock_(()=>refreshSnapshot_(cache,target,true)));}
-function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot===current&&!snap.legacy,error};}
+function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}let exportError=null;try{exportError=JSON.parse(P.getProperty('wholesale_export_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot===current&&!snap.legacy,error,exportAt:P.getProperty('wholesale_export_at')||'',exportError};}
 
 // ---------- Requests ----------
-function submitRequests_(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qtyOut_(qty),max,statusOut_('ACTIVE'),now,now];});return lock_(()=>{const s=sheet_('Requests');ensureGrid_(s,s.getLastRow()+data.length,11);s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
+function submitRequests_(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qtyOut_(qty),max,statusOut_('ACTIVE'),now,now];});EXPORT_PENDING=true;return lock_(()=>{const s=sheet_('Requests'),start=s.getLastRow()+1;ensureGrid_(s,start+data.length-1,11);s.getRange(start,3,data.length,4).setNumberFormat('@');s.getRange(start,1,data.length,11).setValues(data);return data.length;});}
 function buyCap_(maximum,rates){
   let best=0;
   for(let i=0;i<rates.length;i++){
@@ -249,10 +253,10 @@ function data_(u){
  });
 }
 function listRequests_(token){return data_(auth_(token));}
-function updateRequest_(token,id,quantity,max,status){const u=auth_(token);return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),posInt_(max),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
-function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
+function updateRequest_(token,id,quantity,max,status){const u=auth_(token);EXPORT_PENDING=true;return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),posInt_(max),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
+function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);EXPORT_PENDING=true;return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
 function listPartners_(token){auth_(token,true);return rows_('Partners').map(r=>({id:r[0],name:r[1],rates:JSON.parse(r[3]),active:r[4]===true}));}
-function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
+function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
 
 
 // ---------- Sheet helpers ----------
@@ -347,6 +351,47 @@ function cardHistory_(token,id){
  points.push({date:snap.slot,price:price_(card.base,u.rates)});return {name:card.name,points};
 }
 
+// ---------- Collection list export ----------
+// One row per card with open requests (active partner, status 有効, quantity left): what to buy and the highest buy price
+// that still keeps every partner's maximum (the largest of the per-request caps).
+function collectionRows_(){
+  const groups=new Map();
+  for(const r of data_({admin:true})){
+    if(!r.eligible)continue;
+    let g=groups.get(r.cardId);
+    if(!g){g={id:r.cardId,name:safe_(String(r.name).replace(/^'/,'')),number:safe_(String(r.number).replace(/^'/,'')),set:safe_(String(r.set).replace(/^'/,'')),rarity:safe_(r.rarity),qty:0,unlimited:0,cap:0,base:r.base,partners:new Set(),image:r.image};groups.set(r.cardId,g)}
+    if(r.remaining==='UNLIMITED')g.unlimited++;else g.qty+=r.remaining;
+    g.cap=Math.max(g.cap,r.buyCap||0);g.partners.add(r.partnerName);
+  }
+  return [...groups.values()].sort((a,b)=>b.cap-a.cap||(a.id<b.id?-1:1)).map(g=>[String(g.id).replace(/^cr/,''),g.name,g.number,g.set,g.rarity,g.qty||'',g.unlimited||'',g.cap,g.base??'',[...g.partners].join('、'),g.image]);
+}
+// Row 1: last update, row 2: headings, row 3+: data in columns A–K. Columns to the right are left alone (for lookup formulas).
+function writeCollection_(s,rows,stamp){
+  const n=COLLECTION_HEADERS.length;
+  ensureGrid_(s,rows.length+2,n);
+  s.getRange(1,1).setValue('最終更新：'+stamp+'（依頼・変更・確保記録・取り込みのたびに自動で書き換わります。A〜K列は編集しないでください）');
+  s.getRange(2,1,1,n).setValues([COLLECTION_HEADERS]);
+  const last=s.getLastRow();if(last>=3)s.getRange(3,1,last-2,n).clearContent();
+  if(rows.length){s.getRange(3,1,rows.length,5).setNumberFormat('@');s.getRange(3,10,rows.length,2).setNumberFormat('@');s.getRange(3,1,rows.length,n).setValues(rows.map(r=>[String(r[0]),...r.slice(1)]))}
+}
+function collectionSheet_(book,name){let s=book.getSheetByName(name);if(!s){s=book.insertSheet(name);s.setFrozenRows(2)}return s}
+function exportCollection_(){
+  try{
+    lock_(()=>{
+      const rows=collectionRows_(),stamp=Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm');
+      writeCollection_(collectionSheet_(SpreadsheetApp.openById(P.getProperty('DATA_ID')),COLLECTION_SHEET),rows,stamp);
+      const ext=P.getProperty('EXPORT_ID');
+      if(ext)writeCollection_(collectionSheet_(SpreadsheetApp.openById(ext),EXPORT_SHEET),rows,stamp);
+      SpreadsheetApp.flush();
+      P.setProperty('wholesale_export_at',stamp);
+    });
+    if(P.getProperty('wholesale_export_error'))P.deleteProperty('wholesale_export_error');
+  }catch(err){
+    P.setProperty('wholesale_export_error',JSON.stringify({at:new Date().toISOString(),message:String(err?.message||err).slice(0,300)}));
+    console.error('Collection export failed: '+err);
+  }
+}
+
 // ---------- One-time migration to stable IDs (runs automatically, keeps the old PriceHistory sheet) ----------
 function migrateIds_(){
   if(P.getProperty('wholesale_ids_v2'))return;
@@ -410,6 +455,7 @@ function doPost(e){
     REQUEST_IP=typeof x.ip==='string'?x.ip.slice(0,64):'';
     migrateSheetNames_();
     const result=allowed[x.action][0].apply(null,x.args);
+    if(EXPORT_PENDING)exportCollection_();   // after the change is saved; a failed export never fails the request
     return json({ok:true,result:result===undefined?null:result});
   }catch(err){
     const msg=String(err?.message||'Request failed.');
