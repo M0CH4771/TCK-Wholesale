@@ -1,9 +1,20 @@
 const P = PropertiesService.getScriptProperties();
 const SOURCE_ID = P.getProperty("SOURCE_ID");
-const HEADERS = {Partners:['ID','Name','Password hash','Rates JSON','Active'], Requests:['ID','Partner ID','Card ID','Card name','Card number','Set','Quantity','Maximum JPY','Status','Created','Updated'], Acquisitions:['ID','Request ID','Quantity','Unit JPY','Date']};
-const CATALOG_HEADERS = ['Card ID','Base JPY','Card JSON'];      // CatalogSnapshot: row 2 holds {slot,version,count} in Card JSON
-const LOG_HEADERS = ['Slot','Card ID','Base JPY'];               // PriceLog: one row per price change (0 = removed)
-const CHANGE_HEADERS = ['Card ID','Before JPY','After JPY'];     // LatestChanges: row 2 holds {from,to} in Card ID
+// The private spreadsheet is for store staff, so sheet names, headings and request status/quantity values are Japanese.
+// Code uses the English keys below; the partner UI and API stay English.
+const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動'};
+const HEADERS = {
+  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（JSON）','有効'],
+  Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時'],
+  Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時'],
+  Favorites:['取引先ID','カードID','有効','更新日時'],
+  CatalogSnapshot:['カードID','元価格（円）','カード情報（JSON）'],   // row 2 holds {slot,version,count}
+  PriceLog:['時点','カードID','元価格（円）'],                        // one row per price change (0 = removed)
+  LatestChanges:['カードID','変動前（円）','変動後（円）']             // row 2 holds {from,to}
+};
+const SETUP_SHEETS = ['Partners','Requests','Acquisitions'];
+const OLD_HISTORY_SHEET = '（削除可）旧価格履歴';
+const STATUS_JA = {ACTIVE:'有効',PAUSED:'一時停止',CANCELLED:'キャンセル'}, UNLIMITED_JA = '無制限';
 const MANIFEST_KEY = 'wholesale_catalog_v4', BACKOFF_KEY = 'wholesale_catalog_backoff_v4';
 const MIN_CATALOG_RATIO = 0.9;   // refuse a refresh that loses more than 10% of the cards
 const REFRESH_BACKOFF_SEC = 300; // wait 5 minutes before retrying a failed/refused refresh
@@ -13,19 +24,24 @@ let REQUEST_IP = '';             // set by doPost from the Worker (trusted only 
 function setup_() {
   if (P.getProperty('DATA_ID')) throw new Error('Already initialized.');
   const pass=P.getProperty('ADMIN_PASSWORD'); if (!pass || pass.length<12) throw new Error('Set ADMIN_PASSWORD (12+ characters) first.');
-  const db=SpreadsheetApp.create('TCK Wholesale — Private Operations');
+  const db=SpreadsheetApp.create('TCK Wholesale 卸管理（非公開）');
   P.setProperty('PEPPER', Utilities.getUuid()+Utilities.getUuid());
   P.setProperty('ADMIN_HASH', hash_('admin',pass));
-  Object.keys(HEADERS).forEach((n,i)=>{const s=i===0?db.getSheets()[0].setName(n):db.insertSheet(n);s.appendRow(HEADERS[n]);s.setFrozenRows(1);});
+  SETUP_SHEETS.forEach((n,i)=>{const s=i===0?db.getSheets()[0].setName(SHEETS[n]):db.insertSheet(SHEETS[n]);s.appendRow(HEADERS[n]);s.setFrozenRows(1);});
   P.setProperty('DATA_ID',db.getId()); P.deleteProperty('ADMIN_PASSWORD');
-  P.setProperty('wholesale_ids_v2','1');
+  P.setProperty('wholesale_ids_v2','1');P.setProperty('wholesale_sheets_ja','1');
   console.log('Private operations spreadsheet: '+db.getUrl());
 }
 // The browser UI lives on GitHub Pages. No HtmlService page is served, so google.script.run cannot reach this project.
 function doGet(){return ContentService.createTextOutput('Not found.');}
 function hash_(id,pass){return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(id+'\n'+pass,P.getProperty('PEPPER')));}
-function sheet_(name){return SpreadsheetApp.openById(P.getProperty('DATA_ID')).getSheetByName(name);}
-function rows_(name){const s=sheet_(name);return s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,HEADERS[name].length).getValues();}
+function sheet_(key){return SpreadsheetApp.openById(P.getProperty('DATA_ID')).getSheetByName(SHEETS[key]);}
+function rows_(key){const s=sheet_(key);const v=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,HEADERS[key].length).getValues();if(key==='Requests')v.forEach(r=>{r[6]=qtyIn_(r[6]);r[8]=statusIn_(r[8])});return v;}
+// Request quantity/status are stored in Japanese on the sheet and handled as English codes in code (English values are still accepted).
+function statusIn_(v){v=String(v).trim();return Object.keys(STATUS_JA).find(k=>STATUS_JA[k]===v)||v.toUpperCase()}
+function statusOut_(v){return STATUS_JA[v]||v}
+function qtyIn_(v){return v===UNLIMITED_JA||String(v).toUpperCase()==='UNLIMITED'?'UNLIMITED':v}
+function qtyOut_(v){return v==='UNLIMITED'?UNLIMITED_JA:v}
 function lock_(fn){const l=LockService.getScriptLock();l.waitLock(20000);try{return fn();}finally{l.releaseLock();}}
 function eq_(a,b){a=String(a);b=String(b);let v=a.length^b.length;for(let i=0;i<Math.max(a.length,b.length);i++)v|=(a.charCodeAt(i)||0)^(b.charCodeAt(i)||0);return v===0;}
 function byId_(a,b){return a.id<b.id?-1:a.id>b.id?1:0}
@@ -116,7 +132,7 @@ function cachedSnapshot_(cache,target){
 // Must be called inside lock_. force=true skips the shrink check and the retry wait (admin "取り込む" button).
 function refreshSnapshot_(cache,target,force){
   migrateIds_();
-  const s=ensureTable_('CatalogSnapshot',CATALOG_HEADERS);
+  const s=ensureTable_('CatalogSnapshot');
   let snap=readSnapshotSheet_(s);
   if((!snap||snap.legacy||snap.slot!==target)&&(force||!cache.get(BACKOFF_KEY))){
     try{
@@ -145,7 +161,7 @@ function readSnapshotSheet_(s){
   const n=s.getLastRow();if(n<3)return null;
   try{
     const head=s.getRange(1,1,1,3).getDisplayValues()[0],data=s.getRange(2,1,n-1,3).getValues();
-    if(head.join('\t')===CATALOG_HEADERS.join('\t')){
+    if([HEADERS.CatalogSnapshot,['Card ID','Base JPY','Card JSON']].some(h=>h.join('\t')===head.join('\t'))){
       const meta=JSON.parse(data[0][2]);
       const cards=data.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(([id,base,json])=>{const [name,number,set,rarity,image]=JSON.parse(json);return {id:String(id),name,number,set,rarity,image,base}});
       return typeof meta?.slot==='string'&&typeof meta.version==='string'&&cards.length?{slot:meta.slot,version:meta.version,cards}:null;
@@ -157,7 +173,7 @@ function readSnapshotSheet_(s){
   }catch(err){console.error('Unreadable CatalogSnapshot: '+err);return null}
 }
 function writeSnapshotSheet_(s,snap){
-  const values=[CATALOG_HEADERS,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image])])];
+  const values=[HEADERS.CatalogSnapshot,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image])])];
   const old=s.getLastRow();while(values.length<old)values.push(['','','']);
   ensureGrid_(s,values.length,3);
   s.getRange(1,1,values.length,1).setNumberFormat('@');
@@ -188,7 +204,7 @@ function refreshCatalog_(token){auth_(token,true);const cache=CacheService.getSc
 function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot===current&&!snap.legacy,error};}
 
 // ---------- Requests ----------
-function submitRequests_(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qty,max,'ACTIVE',now,now];});return lock_(()=>{const s=sheet_('Requests');ensureGrid_(s,s.getLastRow()+data.length,11);s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
+function submitRequests_(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=posInt_(x.max);return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qtyOut_(qty),max,statusOut_('ACTIVE'),now,now];});return lock_(()=>{const s=sheet_('Requests');ensureGrid_(s,s.getLastRow()+data.length,11);s.getRange(s.getLastRow()+1,1,data.length,11).setValues(data);return data.length;});}
 function buyCap_(maximum,rates){
   let best=0;
   for(let i=0;i<rates.length;i++){
@@ -212,16 +228,16 @@ function data_(u){
  });
 }
 function listRequests_(token){return data_(auth_(token));}
-function updateRequest_(token,id,quantity,max,status){const u=auth_(token);return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qty,posInt_(max),status]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
+function updateRequest_(token,id,quantity,max,status){const u=auth_(token);return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),posInt_(max),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
 function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
 function listPartners_(token){auth_(token,true);return rows_('Partners').map(r=>({id:r[0],name:r[1],rates:JSON.parse(r[3]),active:r[4]===true}));}
 function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
 
 
 // ---------- Sheet helpers ----------
-function ensureTable_(name,headers){
- const db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));let s=db.getSheetByName(name);
- if(!s){s=db.insertSheet(name);s.getRange(1,1,1,headers.length).setValues([headers]);s.setFrozenRows(1)}
+function ensureTable_(key){
+ const headers=HEADERS[key],db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));let s=db.getSheetByName(SHEETS[key]);
+ if(!s){s=db.insertSheet(SHEETS[key]);s.getRange(1,1,1,headers.length).setValues([headers]);s.setFrozenRows(1)}
  // Unused columns still count toward the 10 million cell limit of the spreadsheet.
  if(s.getMaxColumns()>headers.length)s.deleteColumns(headers.length+1,s.getMaxColumns()-headers.length);
  return s;
@@ -235,7 +251,7 @@ function getFavorites_(token){
 function setFavorite_(token,id,active){
  const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000||typeof active!=='boolean')throw Error('Invalid request.');
  if(active&&!catalog_().some(c=>c.id===id))throw Error('Card unavailable. Refresh the catalog.');
- return lock_(()=>{const s=ensureTable_('Favorites',['Partner ID','Card ID','Active','Updated']);const rows=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,4).getValues();const i=rows.findIndex(x=>x[0]===u.id&&x[1]===id);if(i>=0)s.getRange(i+2,3,1,2).setValues([[active,new Date()]]);else if(active){ensureGrid_(s,s.getLastRow()+1,4);s.appendRow([u.id,id,true,new Date()])}return true});
+ return lock_(()=>{const s=ensureTable_('Favorites');const rows=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,4).getValues();const i=rows.findIndex(x=>x[0]===u.id&&x[1]===id);if(i>=0)s.getRange(i+2,3,1,2).setValues([[active,new Date()]]);else if(active){ensureGrid_(s,s.getLastRow()+1,4);s.appendRow([u.id,id,true,new Date()])}return true});
 }
 function previewPrices_(token,partnerId,version){
  auth_(token,true);const p=rows_('Partners').find(r=>r[0]===partnerId);if(!p)throw Error('Request not found.');
@@ -251,7 +267,7 @@ function recentSlots_(current,count){const out=[];let [d,t]=current.split(' ');f
 // PriceLog keeps one row per card and slot only when the base price changed (0 = removed from the catalog),
 // sorted by card ID then slot so a card's rows are contiguous. LatestChanges holds the newest slot's changes for "Price trends".
 function recordHistory_(prev,next){
-  const s=ensureTable_('PriceLog',LOG_HEADERS),logged=P.getProperty('wholesale_log_slot')||'';
+  const s=ensureTable_('PriceLog'),logged=P.getProperty('wholesale_log_slot')||'';
   let before,from;
   if(prev&&!prev.legacy&&prev.slot===logged&&prev.slot<next.slot){before=new Map(prev.cards.map(c=>[c.id,c.base]));from=prev.slot}
   else {({before,from}=latestLogged_(s,next.slot));if(logged&&logged<next.slot&&logged>from)from=logged}
@@ -267,7 +283,7 @@ function recordHistory_(prev,next){
     }
     SpreadsheetApp.flush();P.setProperty('wholesale_log_slot',next.slot);
   }
-  const c=ensureTable_('LatestChanges',CHANGE_HEADERS),values=[[JSON.stringify({from:from||'',to:next.slot}),'',''],...changes];
+  const c=ensureTable_('LatestChanges'),values=[[JSON.stringify({from:from||'',to:next.slot}),'',''],...changes];
   const old=c.getLastRow()-1;while(values.length<old)values.push(['','','']);
   ensureGrid_(c,values.length+1,3);
   c.getRange(2,1,values.length,1).setNumberFormat('@');
@@ -315,13 +331,13 @@ function migrateIds_(){
   if(P.getProperty('wholesale_ids_v2'))return;
   const db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));
   const newId=v=>{const s=String(v);if(!s.startsWith('['))return s;try{const [name,number,set,image]=JSON.parse(s);return cardId_(name,number,set,image)}catch{return s}};
-  for(const [name,col] of [['Requests',3],['Favorites',2]]){
-    const s=db.getSheetByName(name);if(!s||s.getLastRow()<2)continue;
+  for(const [key,col] of [['Requests',3],['Favorites',2]]){
+    const s=db.getSheetByName(SHEETS[key])||db.getSheetByName(key);if(!s||s.getLastRow()<2)continue;
     const r=s.getRange(2,col,s.getLastRow()-1,1),v=r.getValues();
     if(v.some(x=>String(x[0]).startsWith('[')))r.setValues(v.map(x=>[newId(x[0])]));
   }
-  const old=db.getSheetByName('PriceHistory');
-  if(old&&!db.getSheetByName('PriceLog')&&old.getLastRow()>1&&old.getLastColumn()>1){
+  const old=db.getSheetByName('PriceHistory')||db.getSheetByName(OLD_HISTORY_SHEET);
+  if(old&&!db.getSheetByName(SHEETS.PriceLog)&&!db.getSheetByName('PriceLog')&&old.getLastRow()>1&&old.getLastColumn()>1){
     const width=old.getLastColumn(),heads=old.getRange(1,1,1,width).getDisplayValues()[0],vals=old.getRange(2,1,old.getLastRow()-1,width).getValues();
     const bySlot=new Map();
     heads.forEach((h,i)=>{const m=String(h).trim().match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/);if(i&&m)bySlot.set(m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0')+' '+(m[4]?m[4].padStart(2,'0')+':'+m[5]:'00:00'),i)});
@@ -330,12 +346,34 @@ function migrateIds_(){
       const id=newId(r[0]);if(!id||id.startsWith('['))continue;let prev=null;
       for(const [slot,i] of cols){const base=Number.isFinite(r[i])&&r[i]>0?r[i]:0;if(prev===null&&base===0)continue;if(base!==prev)entries.set(id+'\n'+slot,[slot,id,base]);prev=base}
     }
-    const s=ensureTable_('PriceLog',LOG_HEADERS),rows=[...entries.values()];
+    const s=ensureTable_('PriceLog'),rows=[...entries.values()];
     if(rows.length){ensureGrid_(s,rows.length+1,3);s.getRange(2,1,rows.length,2).setNumberFormat('@');s.getRange(2,1,rows.length,3).setValues(rows);s.getRange(2,1,rows.length,3).sort([{column:2,ascending:true},{column:1,ascending:true}])}
     if(cols.length)P.setProperty('wholesale_log_slot',cols[cols.length-1][0]);
     SpreadsheetApp.flush();
   }
   P.setProperty('wholesale_ids_v2','1');
+}
+
+// ---------- One-time rename of the v14 English sheets to Japanese ----------
+function migrateSheetNames_(){
+  if(P.getProperty('wholesale_sheets_ja'))return;
+  lock_(()=>{
+    if(P.getProperty('wholesale_sheets_ja'))return;
+    const db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));
+    for(const key of Object.keys(SHEETS)){
+      const s=db.getSheetByName(key);
+      if(!s||db.getSheetByName(SHEETS[key]))continue;
+      s.setName(SHEETS[key]);
+      ensureGrid_(s,1,HEADERS[key].length);
+      s.getRange(1,1,1,HEADERS[key].length).setValues([HEADERS[key]]);
+    }
+    const r=db.getSheetByName(SHEETS.Requests);
+    if(r&&r.getLastRow()>1){const g=r.getRange(2,7,r.getLastRow()-1,3);g.setValues(g.getValues().map(([q,max,st])=>[qtyOut_(qtyIn_(q)),max,statusOut_(statusIn_(st))]))}
+    const old=db.getSheetByName('PriceHistory');if(old&&!db.getSheetByName(OLD_HISTORY_SHEET))old.setName(OLD_HISTORY_SHEET);
+    if(db.getName()==='TCK Wholesale — Private Operations')db.rename('TCK Wholesale 卸管理（非公開）');
+    SpreadsheetApp.flush();
+    P.setProperty('wholesale_sheets_ja','1');
+  });
 }
 
 // JSON API for the Cloudflare Worker (key API_KEY) and the GitHub Actions catalog sync (key CATALOG_KEY).
@@ -349,6 +387,7 @@ function doPost(e){
     const expected=P.getProperty(x.action==='publicCatalog'?'CATALOG_KEY':'API_KEY');
     if(!expected||expected.length<32||typeof x.key!=='string'||!eq_(x.key,expected))return json({ok:false,error:'Invalid request.'});
     REQUEST_IP=typeof x.ip==='string'?x.ip.slice(0,64):'';
+    migrateSheetNames_();
     const result=allowed[x.action][0].apply(null,x.args);
     return json({ok:true,result:result===undefined?null:result});
   }catch(err){
