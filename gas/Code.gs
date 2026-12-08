@@ -112,7 +112,28 @@ function cardId_(name,number,set,image){
   if(m)return 'cr'+m[1];
   return 'h'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,[set,number,name].join('\n'),Utilities.Charset.UTF_8)).slice(0,22);
 }
-function readCatalog_(){const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName('素体');if(!s)throw Error('元シートに「素体」タブがありません');if(s.getLastRow()<2)return [];const values=s.getRange(2,1,s.getLastRow()-1,15).getDisplayValues();const seen=new Set();let duplicates=0;const cards=values.flatMap(r=>{const raw=r[9].trim();if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];const base=Number(raw.replace(/[¥￥,\s]/g,''));if(!r[7]||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(r[14]))return [];const id=cardId_(r[7],r[1],r[3],r[14]);if(seen.has(id)){duplicates++;return []}seen.add(id);return [{id,name:r[7],number:r[1],set:r[3],rarity:r[0],image:r[14],base}];});if(duplicates)console.warn('Skipped '+duplicates+' rows that share an image product number');return cards;}
+// Source: the 「買取価格」 tab of the spreadsheet in Script property SOURCE_ID. Columns are found by their heading, so reordering is safe.
+const SOURCE_SHEET = '買取価格';
+const SOURCE_COLUMNS = {productId:'ocha_product_id',name:'カード',number:'型番',set:'パックコード',rarity:'レアリティ',price:'買取価格',image:'画像URL'};
+function readCatalog_(){
+  const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName(SOURCE_SHEET);
+  if(!s)throw Error('元シートに「'+SOURCE_SHEET+'」タブがありません');
+  const last=s.getLastRow();if(last<2)return [];
+  const head=s.getRange(1,1,1,s.getLastColumn()).getDisplayValues()[0].map(h=>String(h).replace(/^\ufeff/,'').trim()),col={};
+  for(const [key,label] of Object.entries(SOURCE_COLUMNS)){const i=head.indexOf(label);if(i<0)throw Error('元シートの見出しに「'+label+'」がありません');col[key]=i}
+  const values=s.getRange(2,1,last-1,Math.max(...Object.values(col))+1).getDisplayValues(),seen=new Set();let duplicates=0;
+  const cards=values.flatMap(r=>{
+    const raw=r[col.price].trim(),name=r[col.name].trim(),image=r[col.image].trim(),pid=r[col.productId].trim();
+    if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];   // blank rows (only the 「カード」 formula) are skipped here
+    const base=Number(raw.replace(/[¥￥,\s]/g,''));
+    if(!name||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(image))return [];
+    const number=r[col.number].trim(),set=r[col.set].trim(),id=/^\d+$/.test(pid)?'cr'+pid:cardId_(name,number,set,image);
+    if(seen.has(id)){duplicates++;return []}seen.add(id);
+    return [{id,name,number,set,rarity:r[col.rarity].trim(),image,base}];
+  });
+  if(duplicates)console.warn('Skipped '+duplicates+' duplicate product rows');
+  return cards;
+}
 function catalogVersion_(cards){return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image])),Utilities.Charset.UTF_8));}
 
 function catalogSnapshot_(){
@@ -137,7 +158,7 @@ function refreshSnapshot_(cache,target,force){
   if((!snap||snap.legacy||snap.slot!==target)&&(force||!cache.get(BACKOFF_KEY))){
     try{
       const cards=readCatalog_().sort(byId_);
-      if(!cards.length)throw Error('元シートの「素体」に取り込める行がありません');
+      if(!cards.length)throw Error('元シートの「'+SOURCE_SHEET+'」に取り込める行がありません');
       const prevCount=snap?snap.cards.length:0;
       if(!force&&prevCount&&cards.length<prevCount*MIN_CATALOG_RATIO)throw Error('件数が前回 '+prevCount+'件 → '+cards.length+'件 に減ったため取り込みを保留しました（元シートの更新途中の可能性）');
       const next={version:catalogVersion_(cards),slot:target,cards};
