@@ -4,9 +4,9 @@ const SOURCE_ID = P.getProperty("SOURCE_ID");
 // Code uses the English keys below; the partner UI and API stay English.
 const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況'};
 const HEADERS = {
-  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値'],
-  Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時'],
-  Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時'],
+  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）'],
+  Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
+  Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時','仲介手数料率（%）'],
   Favorites:['取引先ID','カードID','有効','更新日時'],
   CatalogSnapshot:['カードID','元価格（円）','カード情報（JSON）'],   // row 2 holds {slot,version,count}
   PriceLog:['時点','カードID','元価格（円）'],                        // one row per price change (0 = removed)
@@ -22,6 +22,9 @@ let REQUEST_IP = '';             // set by doPost from the Worker (trusted only 
 let EXPORT_PENDING = false;      // set when requests, acquisitions, partner rates or base prices change
 // Collection list: written to 「集荷リスト」 here and, when Script property EXPORT_ID is set, to 「卸依頼（自動）」 in that spreadsheet.
 const COLLECTION_SHEET = '集荷リスト', EXPORT_SHEET = '卸依頼（自動）';
+// Broker fee: a share of each partner's sales (確定単価 × 枚数) paid to the intermediary. Never sent to partners.
+const DEFAULT_FEE_PCT = 3;
+function feePct_(v){if(v===''||v==null)return DEFAULT_FEE_PCT;const n=Number(v);return Number.isFinite(n)&&n>=0&&n<=100?n:DEFAULT_FEE_PCT}
 const COLLECTION_HEADERS = ['カードID','カード名','型番','セット','レアリティ','状態','必要枚数','無制限の依頼','買取上限（円）','元価格（円）','依頼した取引先','画像URL'];
 
 // Run once from the editor after adding ADMIN_PASSWORD in Script properties.
@@ -33,7 +36,7 @@ function setup_() {
   P.setProperty('ADMIN_HASH', hash_('admin',pass));
   SETUP_SHEETS.forEach((n,i)=>{const s=i===0?db.getSheets()[0].setName(SHEETS[n]):db.insertSheet(SHEETS[n]);s.appendRow(HEADERS[n]);s.setFrozenRows(1);});
   P.setProperty('DATA_ID',db.getId()); P.deleteProperty('ADMIN_PASSWORD');
-  P.setProperty('wholesale_ids_v2','1');P.setProperty('wholesale_sheets_ja','1');P.setProperty('wholesale_rates_text_v1','1');P.setProperty('wholesale_partner_defaults_v1','1');
+  P.setProperty('wholesale_ids_v2','1');P.setProperty('wholesale_sheets_ja','1');P.setProperty('wholesale_rates_text_v1','1');P.setProperty('wholesale_partner_defaults_v1','1');P.setProperty('wholesale_fee_v1','1');
   console.log('Private operations spreadsheet: '+db.getUrl());
 }
 // The browser UI lives on GitHub Pages. No HtmlService page is served, so google.script.run cannot reach this project.
@@ -314,18 +317,18 @@ function data_(u){
   const a=acqById.get(r[0])||[],collected=a.reduce((sum,x)=>sum+Number(x[2]),0),c=catalog.get(r[2]),partner=partners?.get(r[1]);
   const rates=u.admin?(partner?ratesOrNull_(partner[3]):null):u.rates;
   const current=c&&rates?price_(c.base,rates):null;
-  const spec=maxSpec_(r[7]),eff=effectiveMax_(spec,current),noLimit=eff===Infinity;
+  const spec=maxSpec_(r[7]),eff=effectiveMax_(spec,current),noLimit=eff===Infinity,partnerFee=u.admin?feePct_(partner?.[6]):0;
   const status=r[6]!=='UNLIMITED'&&collected>=r[6]?'Completed':r[8]==='CANCELLED'?'Cancelled':r[8]==='PAUSED'||u.admin&&partner?.[4]!==true?'Paused':current===null?'Unavailable':!noLimit&&current>eff?'Over Budget':'Collecting';
-  return {id:r[0],cardId:r[2],partner:u.admin?r[1]:undefined,partnerName:u.admin?(partner?.[1]||r[1]):undefined,name:r[3],number:r[4],set:r[5],image:c?.image||'',rarity:c?.rarity||'',quantity:r[6],max:noLimit?null:eff,maxSpec:spec,maxInvalid:!spec,overBy:status==='Over Budget'?current-eff:0,current,status,rawStatus:r[8],collected,remaining:r[6]==='UNLIMITED'?'UNLIMITED':Math.max(0,r[6]-collected),base:u.admin?c?.base:undefined,buyCap:u.admin&&rates?(noLimit?null:buyCap_(eff,rates)):undefined,eligible:u.admin?Boolean(partner?.[4]===true&&r[8]==='ACTIVE'&&(r[6]==='UNLIMITED'||collected<r[6])):undefined,created:new Date(r[9]).toISOString(),acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};
+  return {id:r[0],cardId:r[2],partner:u.admin?r[1]:undefined,partnerName:u.admin?(partner?.[1]||r[1]):undefined,name:r[3],number:r[4],set:r[5],image:c?.image||'',rarity:c?.rarity||'',quantity:r[6],max:noLimit?null:eff,maxSpec:spec,maxInvalid:!spec,overBy:status==='Over Budget'?current-eff:0,current,status,rawStatus:r[8],collected,remaining:r[6]==='UNLIMITED'?'UNLIMITED':Math.max(0,r[6]-collected),base:u.admin?c?.base:undefined,buyCap:u.admin&&rates?(noLimit?null:buyCap_(eff,rates)):undefined,eligible:u.admin?Boolean(partner?.[4]===true&&r[8]==='ACTIVE'&&(r[6]==='UNLIMITED'||collected<r[6])):undefined,created:new Date(r[9]).toISOString(),overSince:status==='Over Budget'&&r[11] instanceof Date&&!isNaN(r[11])?r[11].toISOString():null,feePct:u.admin?partnerFee:undefined,fee:u.admin?Math.floor(a.reduce((sum,x)=>sum+x[2]*x[3]*(x[5]===''||x[5]==null?partnerFee:feePct_(x[5]))/100,0)+1e-9):undefined,acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};
  });
 }
 function listRequests_(token){return data_(auth_(token));}
 function updateRequest_(token,id,quantity,max,status){const u=auth_(token);EXPORT_PENDING=true;return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),maxText_(maxInput_(max)),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
 function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);EXPORT_PENDING=true;addAcquisition_(id,qty,unit,new Date());return true;}
 function currentPrice_(cardId,partnerId){const c=catalog_().find(x=>x.id===cardId),p=rows_('Partners').find(x=>x[0]===partnerId),rates=p?ratesOrNull_(p[3]):null;return c&&rates?price_(c.base,rates):null}
-function addAcquisition_(id,qty,unit,when){const pre=rows_('Requests').find(x=>x[0]===id),current=pre?currentPrice_(pre[2],pre[1]):null;return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+Number(x[2]||0),0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>effectiveMax_(maxSpec_(r[7]),current))throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,when]);return {name:String(r[3]).replace(/^'/,'')};});}
-function listPartners_(token){auth_(token,true);return rows_('Partners').filter(r=>r[0]).map(r=>({id:r[0],name:r[1],rates:ratesOrNull_(r[3])||[{min:0,pct:0}],active:r[4]===true}));}
-function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],formatRates_(rates),!!input.active];const s=sheet_('Partners'),at=i<0?s.getLastRow()+1:i+2;ensureGrid_(s,at,5);s.getRange(at,4).setNumberFormat('@');s.getRange(at,1,1,5).setValues([row]);s.getRange(at,5).insertCheckboxes();return true;});}
+function addAcquisition_(id,qty,unit,when){const pre=rows_('Requests').find(x=>x[0]===id),current=pre?currentPrice_(pre[2],pre[1]):null;return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+Number(x[2]||0),0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>effectiveMax_(maxSpec_(r[7]),current))throw new Error('Price exceeds maximum.');const fee=feePct_(rows_('Partners').find(p=>p[0]===r[1])?.[6]);sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,when,fee]);return {name:String(r[3]).replace(/^'/,'')};});}
+function listPartners_(token){auth_(token,true);return rows_('Partners').filter(r=>r[0]).map(r=>({id:r[0],name:r[1],rates:ratesOrNull_(r[3])||[{min:0,pct:0}],active:r[4]===true,feePct:feePct_(r[6])}));}
+function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);let fee=null;if(input.feePct!==undefined&&input.feePct!==null&&input.feePct!==''){fee=Number(input.feePct);if(!Number.isFinite(fee)||fee<0||fee>100||Math.round(fee*100)!==fee*100)throw new Error('Enter a valid percentage.')}EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],formatRates_(rates),!!input.active];const s=sheet_('Partners'),at=i<0?s.getLastRow()+1:i+2;ensureGrid_(s,at,5);s.getRange(at,4).setNumberFormat('@');s.getRange(at,1,1,5).setValues([row]);s.getRange(at,5).insertCheckboxes();if(fee!==null||i<0){ensureGrid_(s,at,7);s.getRange(at,7).setValue(fee??DEFAULT_FEE_PCT)}return true;});}
 
 
 // ---------- Partner settings, bulk maximum update, notifications ----------
@@ -463,10 +466,10 @@ function cardHistory_(token,id){
 // ---------- Collection list export ----------
 // One row per card with open requests (active partner, status 有効, quantity left): what to buy and the highest buy price
 // that still keeps every partner's maximum (the largest of the per-request caps).
-function collectionRows_(){
+function collectionRows_(list){
   // Split per card into 集荷中 (today's price is within the maximum), 上限超過 and 掲載対象外, so staff see what to buy now.
   const groups=new Map(),order={'集荷中':0,'上限超過':1,'掲載対象外':2};
-  for(const r of data_({admin:true})){
+  for(const r of list){
     if(!r.eligible)continue;
     const state=r.status==='Collecting'?'集荷中':r.status==='Over Budget'?'上限超過':'掲載対象外',key=r.cardId+'|'+state;
     let g=groups.get(key);
@@ -485,11 +488,20 @@ function writeCollection_(s,rows,stamp){
   const last=s.getLastRow();if(last>=3)s.getRange(3,1,last-2,n).clearContent();
   if(rows.length){s.getRange(3,1,rows.length,6).setNumberFormat('@');s.getRange(3,11,rows.length,2).setNumberFormat('@');s.getRange(3,1,rows.length,n).setValues(rows.map(r=>[String(r[0]),...r.slice(1)]))}
 }
+// 発注依頼 L: when each request was first seen over its maximum (cleared when it is back within budget, paused or closed).
+function syncOverSince_(list){
+  const s=sheet_('Requests'),n=s.getLastRow()-1;if(n<1)return;
+  const ids=s.getRange(2,1,n,1).getValues(),cur=s.getRange(2,12,n,1).getValues(),over=new Set(list.filter(r=>r.status==='Over Budget').map(r=>r.id)),now=new Date();
+  let changed=false;
+  const next=ids.map(([id],i)=>{const v=cur[i][0],want=!!id&&over.has(id),has=v instanceof Date&&!isNaN(v);if(want&&!has){changed=true;return [now]}if(!want&&v!==''){changed=true;return ['']}return [v]});
+  if(changed)s.getRange(2,12,n,1).setNumberFormat('yyyy/mm/dd hh:mm').setValues(next);
+}
 function collectionSheet_(book,name){let s=book.getSheetByName(name);if(!s){s=book.insertSheet(name);s.setFrozenRows(2)}return s}
 function exportCollection_(){
   try{
     lock_(()=>{
-      const rows=collectionRows_(),stamp=Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm');
+      const list=data_({admin:true});syncOverSince_(list);
+      const rows=collectionRows_(list),stamp=Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm');
       writeCollection_(collectionSheet_(SpreadsheetApp.openById(P.getProperty('DATA_ID')),COLLECTION_SHEET),rows,stamp);
       const ext=P.getProperty('EXPORT_ID');
       if(ext)writeCollection_(collectionSheet_(SpreadsheetApp.openById(ext),EXPORT_SHEET),rows,stamp);
@@ -559,7 +571,7 @@ function migrateRates_(){
   lock_(()=>{
     if(P.getProperty('wholesale_rates_text_v1'))return;
     const s=sheet_('Partners'),n=s.getLastRow();
-    s.getRange(1,1,1,5).setValues([HEADERS.Partners]);
+    s.getRange(1,1,1,5).setValues([HEADERS.Partners.slice(0,5)]);
     if(n>=2){
       const g=s.getRange(2,4,n-1,1),v=g.getValues().map(([x])=>{const r=ratesOrNull_(x);return [r?formatRates_(r):x]});
       g.setNumberFormat('@');g.setValues(v);s.getRange(2,5,n-1,1).insertCheckboxes();
@@ -575,7 +587,23 @@ function migratePartnerDefaults_(){
     SpreadsheetApp.flush();P.setProperty('wholesale_partner_defaults_v1','1');
   });
 }
-function migrateAll_(){migrateSheetNames_();migrateRates_();migratePartnerDefaults_();}
+// Adds 取引先 G 仲介手数料率, 発注依頼 L 上限超過の開始 and 確保記録 F 仲介手数料率 (existing rows get the partner's rate).
+function migrateFee_(){
+  if(P.getProperty('wholesale_fee_v1'))return;
+  lock_(()=>{
+    if(P.getProperty('wholesale_fee_v1'))return;
+    const ps=sheet_('Partners'),rs=sheet_('Requests'),as=sheet_('Acquisitions');
+    ensureGrid_(ps,1,7);ps.getRange(1,7).setValue(HEADERS.Partners[6]);
+    ensureGrid_(rs,1,12);rs.getRange(1,12).setValue(HEADERS.Requests[11]);
+    ensureGrid_(as,1,6);as.getRange(1,6).setValue(HEADERS.Acquisitions[5]);
+    const partners=rows_('Partners');
+    if(partners.length){const g=ps.getRange(2,7,partners.length,1);g.setValues(partners.map(p=>[p[0]&&(p[6]===''||p[6]==null)?DEFAULT_FEE_PCT:p[6]]))}
+    const acq=rows_('Acquisitions');
+    if(acq.length){const req=new Map(rows_('Requests').map(r=>[r[0],r[1]])),rate=new Map(partners.map(p=>[p[0],feePct_(p[6])]));as.getRange(2,6,acq.length,1).setValues(acq.map(a=>[a[1]&&(a[5]===''||a[5]==null)?rate.get(req.get(a[1]))??DEFAULT_FEE_PCT:a[5]]))}
+    SpreadsheetApp.flush();P.setProperty('wholesale_fee_v1','1');
+  });
+}
+function migrateAll_(){migrateSheetNames_();migrateRates_();migratePartnerDefaults_();migrateFee_();}
 
 // ---------- Spreadsheet-side management (installable triggers) ----------
 // Run installTriggers once from the Apps Script editor. It adds: an edit trigger and a change trigger on the
