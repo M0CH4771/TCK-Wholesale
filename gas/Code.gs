@@ -2,9 +2,9 @@ const P = PropertiesService.getScriptProperties();
 const SOURCE_ID = P.getProperty("SOURCE_ID");
 // The private spreadsheet is for store staff, so sheet names, headings and request status/quantity values are Japanese.
 // Code uses the English keys below; the partner UI and API stay English.
-const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動'};
+const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況'};
 const HEADERS = {
-  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（JSON）','有効'],
+  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時'],
   Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時'],
   Favorites:['取引先ID','カードID','有効','更新日時'],
@@ -33,7 +33,7 @@ function setup_() {
   P.setProperty('ADMIN_HASH', hash_('admin',pass));
   SETUP_SHEETS.forEach((n,i)=>{const s=i===0?db.getSheets()[0].setName(SHEETS[n]):db.insertSheet(SHEETS[n]);s.appendRow(HEADERS[n]);s.setFrozenRows(1);});
   P.setProperty('DATA_ID',db.getId()); P.deleteProperty('ADMIN_PASSWORD');
-  P.setProperty('wholesale_ids_v2','1');P.setProperty('wholesale_sheets_ja','1');
+  P.setProperty('wholesale_ids_v2','1');P.setProperty('wholesale_sheets_ja','1');P.setProperty('wholesale_rates_text_v1','1');
   console.log('Private operations spreadsheet: '+db.getUrl());
 }
 // The browser UI lives on GitHub Pages. No HtmlService page is served, so google.script.run cannot reach this project.
@@ -100,12 +100,24 @@ function auth_(token,admin=false){
   const r=rows_('Partners').find(x=>x[0]===id&&x[4]===true);
   if(!r){if(record)P.deleteProperty(key);throw new Error('Account disabled.')}
   if(record&&!eq_(record.credential,r[2])){P.deleteProperty(key);throw new Error('Sign in again.')}
-  return {id,name:r[1],rates:JSON.parse(r[3]),admin:false};
+  const rates=ratesOrNull_(r[3]);if(!rates)throw new Error('Account disabled.');   // fix the rate text in 取引先 to re-enable
+  return {id,name:r[1],rates,admin:false};
 }
 function logout_(token){if(typeof token==='string'&&/^[-a-f0-9]{72}$/.test(token)){P.deleteProperty(sessionKey_(token));CacheService.getScriptCache().remove('session:'+token)}}
 function safe_(v){const s=String(v??'');return /^[=+\-@]/.test(s)?"'"+s:s;}
 function posInt_(v,max=100000000){const n=Number(v);if(!Number.isSafeInteger(n)||n<1||n>max)throw new Error('Enter a valid positive integer.');return n;}
 function rates_(v){if(!Array.isArray(v)||!v.length||v.length>20)throw new Error('At least one rate is required.');const a=v.map(x=>({min:Number(x.min),pct:Number(x.pct)}));if(a[0].min!==0||a.some((x,i)=>!Number.isSafeInteger(x.min)||x.min<0||!Number.isFinite(x.pct)||x.pct<0||x.pct>1000||i&&x.min<=a[i-1].min))throw new Error('Rates must begin at 0 with increasing minimum prices and 0–1000% markup.');return a;}
+// Markup rates are stored as text: "13" (flat 13%) or "0:15, 1000:12, 10000:10" (from base price: %). Older JSON is still read.
+function parseRates_(v){
+  if(Array.isArray(v))return rates_(v);
+  const s=String(v??'').trim();
+  if(!s)throw Error('上乗せ率が空です');
+  if(s.startsWith('['))return rates_(JSON.parse(s));
+  if(/^\d+(?:\.\d+)?\s*[%％]?$/.test(s))return rates_([{min:0,pct:Number(s.replace(/[%％]/,''))}]);
+  return rates_(s.split(/[,、\n]+/).map(x=>x.trim()).filter(Boolean).map(x=>{const m=x.match(/^([\d,]+)\s*[:：]\s*(\d+(?:\.\d+)?)\s*[%％]?$/);if(!m)throw Error('上乗せ率の書き方が正しくありません');return {min:Number(m[1].replace(/,/g,'')),pct:Number(m[2])}}));
+}
+function ratesOrNull_(v){try{return parseRates_(v)}catch{return null}}
+function formatRates_(rates){return rates.length===1?String(rates[0].pct):rates.map(r=>r.min+':'+r.pct).join(', ')}
 function price_(base,rates){let rate=rates[0].pct;for(const r of rates)if(base>=r.min)rate=r.pct;const p=base*(1+rate/100);const unit=p>=10000?1000:p>=1000?100:p>=100?10:1;const rounded=Math.ceil((p-1e-8)/unit)*unit;const next=rounded>=10000?1000:rounded>=1000?100:rounded>=100?10:1;return Math.ceil(rounded/next)*next;}
 
 // ---------- Catalog ----------
@@ -246,7 +258,7 @@ function data_(u){
  const catalog=new Map(catalog_().map(c=>[c.id,c]));
  return req.map(r=>{
   const a=acqById.get(r[0])||[],collected=a.reduce((sum,x)=>sum+Number(x[2]),0),c=catalog.get(r[2]),partner=partners?.get(r[1]);
-  const rates=u.admin?(partner?JSON.parse(partner[3]):null):u.rates;
+  const rates=u.admin?(partner?ratesOrNull_(partner[3]):null):u.rates;
   const current=c&&rates?price_(c.base,rates):null;
   const status=r[6]!=='UNLIMITED'&&collected>=r[6]?'Completed':r[8]==='CANCELLED'?'Cancelled':r[8]==='PAUSED'||u.admin&&partner?.[4]!==true?'Paused':current===null?'Unavailable':current>r[7]?'Over Budget':'Collecting';
   return {id:r[0],cardId:r[2],partner:u.admin?r[1]:undefined,partnerName:u.admin?(partner?.[1]||r[1]):undefined,name:r[3],number:r[4],set:r[5],image:c?.image||'',rarity:c?.rarity||'',quantity:r[6],max:r[7],current,status,rawStatus:r[8],collected,remaining:r[6]==='UNLIMITED'?'UNLIMITED':Math.max(0,r[6]-collected),base:u.admin?c?.base:undefined,buyCap:u.admin&&rates?buyCap_(r[7],rates):undefined,eligible:u.admin?Boolean(partner?.[4]===true&&r[8]==='ACTIVE'&&(r[6]==='UNLIMITED'||collected<r[6])):undefined,created:new Date(r[9]).toISOString(),acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};
@@ -254,9 +266,10 @@ function data_(u){
 }
 function listRequests_(token){return data_(auth_(token));}
 function updateRequest_(token,id,quantity,max,status){const u=auth_(token);EXPORT_PENDING=true;return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),posInt_(max),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
-function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);EXPORT_PENDING=true;return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+x[2],0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,new Date()]);return true;});}
-function listPartners_(token){auth_(token,true);return rows_('Partners').map(r=>({id:r[0],name:r[1],rates:JSON.parse(r[3]),active:r[4]===true}));}
-function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],JSON.stringify(rates),!!input.active];const s=sheet_('Partners');if(i<0)s.appendRow(row);else s.getRange(i+2,1,1,5).setValues([row]);return true;});}
+function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);EXPORT_PENDING=true;addAcquisition_(id,qty,unit,new Date());return true;}
+function addAcquisition_(id,qty,unit,when){return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+Number(x[2]||0),0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>r[7])throw new Error('Price exceeds maximum.');sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,when]);return {name:String(r[3]).replace(/^'/,'')};});}
+function listPartners_(token){auth_(token,true);return rows_('Partners').filter(r=>r[0]).map(r=>({id:r[0],name:r[1],rates:ratesOrNull_(r[3])||[{min:0,pct:0}],active:r[4]===true}));}
+function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],formatRates_(rates),!!input.active];const s=sheet_('Partners'),at=i<0?s.getLastRow()+1:i+2;ensureGrid_(s,at,5);s.getRange(at,4).setNumberFormat('@');s.getRange(at,1,1,5).setValues([row]);s.getRange(at,5).insertCheckboxes();return true;});}
 
 
 // ---------- Sheet helpers ----------
@@ -280,7 +293,7 @@ function setFavorite_(token,id,active){
 }
 function previewPrices_(token,partnerId,version){
  auth_(token,true);const p=rows_('Partners').find(r=>r[0]===partnerId);if(!p)throw Error('Request not found.');
- const snap=catalogSnapshot_(),rates=JSON.parse(p[3]),prices=snap.cards.map(c=>price_(c.base,rates));
+ const snap=catalogSnapshot_(),rates=parseRates_(p[3]),prices=snap.cards.map(c=>price_(c.base,rates));
  if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
  return {version:snap.version,slot:snap.slot,rows:catalogRows_(snap,prices)};
 }
@@ -442,6 +455,118 @@ function migrateSheetNames_(){
   });
 }
 
+// One-time conversion of JSON markup rates to the text form, with checkboxes for 有効.
+function migrateRates_(){
+  if(P.getProperty('wholesale_rates_text_v1'))return;
+  lock_(()=>{
+    if(P.getProperty('wholesale_rates_text_v1'))return;
+    const s=sheet_('Partners'),n=s.getLastRow();
+    s.getRange(1,1,1,5).setValues([HEADERS.Partners]);
+    if(n>=2){
+      const g=s.getRange(2,4,n-1,1),v=g.getValues().map(([x])=>{const r=ratesOrNull_(x);return [r?formatRates_(r):x]});
+      g.setNumberFormat('@');g.setValues(v);s.getRange(2,5,n-1,1).insertCheckboxes();
+    }
+    SpreadsheetApp.flush();P.setProperty('wholesale_rates_text_v1','1');
+  });
+}
+function migrateAll_(){migrateSheetNames_();migrateRates_();}
+
+// ---------- Spreadsheet-side management (installable triggers) ----------
+// Run installTriggers once from the Apps Script editor. It adds: an edit trigger and a change trigger on the
+// private spreadsheet, and a 10-minute timer. Handler names have no trailing underscore because triggers call them by name;
+// no HtmlService page is served, so they cannot be called from a browser.
+const ENTRY_FIRST_ROW = 4, ENTRY_ROWS = 50;
+function installTriggers(){
+  const handlers=['onSheetEdit','onSheetChange','periodicSync'];
+  ScriptApp.getProjectTriggers().filter(t=>handlers.includes(t.getHandlerFunction())).forEach(t=>ScriptApp.deleteTrigger(t));
+  const id=P.getProperty('DATA_ID');
+  ScriptApp.newTrigger('onSheetEdit').forSpreadsheet(id).onEdit().create();
+  ScriptApp.newTrigger('onSheetChange').forSpreadsheet(id).onChange().create();
+  ScriptApp.newTrigger('periodicSync').timeBased().everyMinutes(10).create();
+  periodicSync();
+  console.log('Triggers installed: '+ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(', '));
+}
+function onSheetEdit(e){
+  try{
+    migrateAll_();
+    const range=e.range,s=range.getSheet(),name=s.getName(),row=range.getRow(),col=range.getColumn(),rows=range.getNumRows(),cols=range.getNumColumns();
+    if(name===SHEETS.Entry){
+      for(let r=Math.max(row,ENTRY_FIRST_ROW);r<row+rows;r++){
+        if(col<=1&&col+cols-1>=1)s.getRange(r,6).setValue('');
+        if(col<=5&&col+cols-1>=5&&s.getRange(r,5).getValue()===true)commitEntryRow_(s,r);
+      }
+      return;
+    }
+    if(name===SHEETS.PriceView){
+      if(row===1&&col<=3&&col+cols-1>=2){renderPriceView_(s);s.getRange(1,3).setValue(false)}
+      return;
+    }
+    if(name===SHEETS.Requests&&row+rows-1>=2&&col<=9&&col+cols-1>=7){
+      const first=Math.max(row,2),n=row+rows-first,now=new Date();
+      s.getRange(first,11,n,1).setValues(Array.from({length:n},()=>[now]));
+    }
+    if([SHEETS.Requests,SHEETS.Acquisitions,SHEETS.Partners].includes(name)){exportCollection_();writeStatus_()}
+  }catch(err){console.error('onSheetEdit: '+(err?.stack||err))}
+}
+function onSheetChange(e){
+  try{if(['REMOVE_ROW','INSERT_ROW','REMOVE_GRID','INSERT_GRID','OTHER'].includes(e?.changeType)){migrateAll_();exportCollection_();writeStatus_()}}
+  catch(err){console.error('onSheetChange: '+(err?.stack||err))}
+}
+function periodicSync(){
+  try{migrateAll_();catalogSnapshot_();exportCollection_();writeStatus_()}
+  catch(err){console.error('periodicSync: '+(err?.stack||err))}
+}
+const ENTRY_MESSAGES = {'Request is not active.':'この依頼は「有効」ではありません（一時停止・キャンセル・確保完了）','Quantity exceeds request.':'依頼の残り枚数を超えています','Price exceeds maximum.':'上限単価を超えています','Enter a valid positive integer.':'枚数と単価は1以上の整数で入力してください'};
+// 確保入力: A 依頼（選択）, B 枚数, C 確定単価, D 確保日時（空なら今）, E 記録する, F 結果
+function commitEntryRow_(s,row){
+  const [label,qty,unit,date]=s.getRange(row,1,1,4).getValues()[0];
+  try{
+    const m=String(label).match(/#([0-9A-Za-z-]+)\s*$/);if(!m)throw Error('依頼を選んでください');
+    const q=posInt_(qty,1000000),u=posInt_(unit),when=date instanceof Date&&!isNaN(date)?date:new Date();
+    const info=addAcquisition_(m[1],q,u,when);
+    s.getRange(row,1,1,5).setValues([['','','','',false]]);
+    s.getRange(row,6).setValue('✓ '+Utilities.formatDate(new Date(),'Asia/Tokyo','MM/dd HH:mm')+' 記録しました：'+info.name+' '+q+'枚 ¥'+u.toLocaleString('ja-JP'));
+    exportCollection_();writeStatus_();
+  }catch(err){
+    const msg=String(err?.message||err);
+    s.getRange(row,5).setValue(false);
+    s.getRange(row,6).setValue('✗ '+(ENTRY_MESSAGES[msg]||msg));
+  }
+}
+// 取引先別の卸価格: B1 取引先ID, C1 再表示. Row 3 headings, data from row 4.
+function renderPriceView_(s){
+  const pid=String(s.getRange(1,2).getValue()||'').trim(),width=7,last=s.getLastRow();
+  if(last>=4)s.getRange(4,1,last-3,width).clearContent();
+  if(!pid){s.getRange(1,4).setValue('取引先IDを選ぶと一覧が出ます');return}
+  const p=rows_('Partners').find(r=>r[0]===pid);
+  if(!p){s.getRange(1,4).setValue('取引先「'+pid+'」は登録されていません');return}
+  const rates=ratesOrNull_(p[3]);
+  if(!rates){s.getRange(1,4).setValue('取引先「'+p[1]+'」の上乗せ率の書き方が正しくありません（取引先シートを確認）');return}
+  const snap=catalogSnapshot_(),rows=snap.cards.map(c=>[String(c.id).replace(/^cr/,''),safe_(c.name),safe_(c.number),safe_(c.set),safe_(c.rarity),c.base,price_(c.base,rates)]).sort((a,b)=>b[6]-a[6]);
+  ensureGrid_(s,rows.length+3,width);
+  if(rows.length){s.getRange(4,1,rows.length,5).setNumberFormat('@');s.getRange(4,1,rows.length,width).setValues(rows)}
+  s.getRange(1,4).setValue(p[1]+'（上乗せ率 '+formatRates_(rates)+'）の卸価格：'+snap.slot+' 時点・'+rows.length+'件（'+Utilities.formatDate(new Date(),'Asia/Tokyo','MM/dd HH:mm')+' 表示）');
+}
+function writeStatus_(){
+  try{
+    const db=SpreadsheetApp.openById(P.getProperty('DATA_ID'));let s=db.getSheetByName(SHEETS.Status);if(!s)s=db.insertSheet(SHEETS.Status);
+    const st=status_(catalogSnapshot_()),fmt=iso=>iso?Utilities.formatDate(new Date(iso),'Asia/Tokyo','yyyy/MM/dd HH:mm'):'';
+    const values=[
+      ['取り込み・書き出しの状況',''],
+      ['この表の更新',Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm')],
+      ['',''],
+      ['価格の取り込み時点',st.slot],
+      ['現在の時点',st.current],
+      ['取り込み件数',st.count],
+      ['取り込みの状態',st.upToDate?'最新':'保留中（管理画面「卸価格確認」の「今すぐ取り込む」で反映できます）'],
+      ['直近の取り込みエラー',st.error?fmt(st.error.at)+' '+st.error.message:'なし'],
+      ['集荷リストの最終書き出し',st.exportAt||'まだありません'],
+      ['書き出しエラー',st.exportError?fmt(st.exportError.at)+' '+st.exportError.message:'なし']];
+    ensureGrid_(s,values.length,2);
+    s.getRange(1,1,values.length,2).setValues(values.map(r=>[r[0],typeof r[1]==='string'?safe_(r[1]):r[1]]));
+  }catch(err){console.error('writeStatus_: '+err)}
+}
+
 // JSON API for the Cloudflare Worker (key API_KEY) and the GitHub Actions catalog sync (key CATALOG_KEY).
 function doPost(e){
   const json=(x)=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
@@ -453,9 +578,9 @@ function doPost(e){
     const expected=P.getProperty(x.action==='publicCatalog'?'CATALOG_KEY':'API_KEY');
     if(!expected||expected.length<32||typeof x.key!=='string'||!eq_(x.key,expected))return json({ok:false,error:'Invalid request.'});
     REQUEST_IP=typeof x.ip==='string'?x.ip.slice(0,64):'';
-    migrateSheetNames_();
+    migrateAll_();
     const result=allowed[x.action][0].apply(null,x.args);
-    if(EXPORT_PENDING)exportCollection_();   // after the change is saved; a failed export never fails the request
+    if(EXPORT_PENDING){exportCollection_();writeStatus_()}   // after the change is saved; a failed export never fails the request
     return json({ok:true,result:result===undefined?null:result});
   }catch(err){
     const msg=String(err?.message||'Request failed.');
