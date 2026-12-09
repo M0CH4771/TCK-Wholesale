@@ -32,7 +32,7 @@ function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s =>
 // ---------- small helpers ----------
 class UserError extends Error {}
 const fail = msg => { throw new UserError(msg) };
-const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'Invalid markup.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
+const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'Daily write limit.', 'Invalid markup.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
 const enc = new TextEncoder();
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_');
 const sha = async s => b64url(await crypto.subtle.digest('SHA-256', enc.encode(s)));
@@ -236,7 +236,7 @@ async function publicCatalog(env, request, origin) {
   return new Response(body, { status: 200, headers: h });
 }
 function statusOf(m) { const current = slotOf(); let error = null, exportError = null; try { error = JSON.parse(m.catalog_error || 'null') } catch { } try { exportError = JSON.parse(m.export_error || 'null') } catch { } return { slot: m.slot || '', current, count: Number(m.count || 0), upToDate: m.slot >= current, error, syncedAt: m.synced_at || '', exportAt: m.export_at || '', exportError } }
-async function catalogStatus(env, token) { await auth(env, token, true); return statusOf(await getMeta(env, ['slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error'])) }
+async function catalogStatus(env, token) { await auth(env, token, true); return { ...statusOf(await getMeta(env, ['slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error'])), writes: { used: await writesToday(env), limit: writeLimit(env) } } }
 async function refreshCatalog(env, token) {
   await auth(env, token, true);
   const r = await callGas(env, 'refreshCatalog', []);
@@ -342,6 +342,18 @@ async function deleteAcquisition(env, token, id) { await auth(env, token, true);
 
 // ---------- partners and partner settings ----------
 async function listPartners(env, token) { await auth(env, token, true); return (await all(env, 'SELECT * FROM partners ORDER BY id')).map(r => ({ id: r.id, name: r.name, rates: ratesOrNull(r.rates) || [{ min: 0, pct: 0 }], active: r.active === 1, feePct: feePct(r.fee_pct), defaultMax: r.default_max || '', filter: parseFilter(r.filter) })) }
+// Rough count of D1 rows written by catalog imports today (UTC day, same as the free plan's daily limit), kept in meta 'wr:<date>'.
+// D1's free plan allows 100,000 row writes a day; a full markup change rewrites about 4 rows per card (card + price log with its indexes).
+const utcDay = () => new Date().toISOString().slice(0, 10);
+const writeLimit = env => Number(env.D1_DAILY_WRITES) > 0 ? Number(env.D1_DAILY_WRITES) : 100000;
+async function noteWrites(env, results) {
+  try {
+    const n = (results || []).reduce((s, r) => s + (Number(r?.meta?.rows_written) || 0), 0);
+    if (n > 0) await run(env, "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(meta.value,'0') AS INTEGER)+?3", 'wr:' + utcDay(), String(n), n);
+  } catch (e) { console.error(JSON.stringify({ message: 'noteWrites failed', error: String(e) })) }
+}
+async function writesToday(env) { const k = 'wr:' + utcDay(); return Number((await getMeta(env, [k]))[k] || 0) || 0 }
+const writesFor = imp => (Number(imp?.up) + Number(imp?.down)) * 4;
 // Markup tiers for the wholesale base price: [{min, pct}] by the source (ラッシュ) buy price. Apps Script reads them from /sync/state
 // and applies them while importing the source sheet.
 const DEFAULT_MARKUP = [{ min: 0, pct: 10 }];
@@ -361,13 +373,16 @@ async function markupImpact(env, token, tiers) {
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
   const r = await callGas(env, 'markupImpact', [t]);
   if (!r?.ok) fail('Catalog refresh failed.');
-  return r.result;
+  return { ...r.result, estWrites: writesFor(r.result), usedWrites: await writesToday(env), writeLimit: writeLimit(env) };
 }
 async function saveMarkup(env, ctx, token, tiers) {
   await auth(env, token, true);
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
   let cur = null; try { cur = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
   if (JSON.stringify(cur || DEFAULT_MARKUP) === JSON.stringify(t)) return { tiers: t, changed: false, savedAt: Date.now() };
+  // Stop a change that would use up today's D1 write allowance (it would block logins and every save until midnight UTC).
+  const imp = await callGas(env, 'markupImpact', [t]).catch(() => null);
+  if (imp?.ok && writesFor(imp.result) > writeLimit(env) - await writesToday(env)) fail('Daily write limit.');
   await setMeta(env, 'markup', JSON.stringify(t)).run();
   // Apps Script re-imports the source sheet with the new markup (the response does not wait for it).
   ctx.waitUntil(callGas(env, 'refreshCatalog', []).catch(e => console.error(JSON.stringify({ message: 'Markup refresh failed', error: String(e) }))));
@@ -534,7 +549,7 @@ async function syncCards(env, slot, body, quiet) {
     SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]'), 0, json_extract(value,'$[7]') FROM json_each(?1) WHERE true
     ON CONFLICT(id) DO UPDATE SET name=excluded.name, number=excluded.number, set_code=excluded.set_code, rarity=excluded.rarity, image=excluded.image, base=excluded.base, removed=0, reg=excluded.reg
     WHERE cards.removed<>0 OR cards.base IS NOT excluded.base OR cards.name IS NOT excluded.name OR cards.number IS NOT excluded.number OR cards.set_code IS NOT excluded.set_code OR cards.rarity IS NOT excluded.rarity OR cards.image IS NOT excluded.image OR cards.reg IS NOT excluded.reg`).bind(body));
-  await env.DB.batch(stmts);
+  await noteWrites(env, await env.DB.batch(stmts));
   return { ok: true };
 }
 async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
@@ -542,7 +557,7 @@ async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
   const stmts = [];
   if (!quiet) stmts.push(env.DB.prepare(`INSERT INTO price_log(card_id, slot, base, prev) SELECT id, ?2, 0, base FROM cards WHERE removed=0 AND id NOT IN (SELECT value FROM json_each(?1)) ON CONFLICT(card_id, slot) DO NOTHING`).bind(idsJson, slot));
   stmts.push(env.DB.prepare('UPDATE cards SET removed=1 WHERE removed=0 AND id NOT IN (SELECT value FROM json_each(?1))').bind(idsJson));
-  await env.DB.batch(stmts);
+  await noteWrites(env, await env.DB.batch(stmts));
   const count = (await first(env, 'SELECT COUNT(*) n FROM cards WHERE removed=0')).n;
   const build = [env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, COALESCE(group_concat(base, ',' ORDER BY id),'') FROM cards WHERE removed=0`).bind('bases:' + version),
     env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, v FROM (${ATTRS_SQL})`).bind('attrs:' + version)];
@@ -551,7 +566,7 @@ async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
   build.push(setMeta(env, 'version', version), setMeta(env, 'slot', slot), setMeta(env, 'from_slot', from), setMeta(env, 'count', count), setMeta(env, 'synced_at', nowIso()), setMeta(env, 'catalog_error', null));
   // Keep this and the previous version (a visitor may be mid-load); drop older catalog parts, bases and price lists.
   build.push(env.DB.prepare(`DELETE FROM blobs WHERE (key LIKE 'bases:%' OR key LIKE 'attrs:%' OR key LIKE 'cat:%' OR key LIKE 'prices:%') AND substr(key, instr(key, ':') + 1, length(?1)) NOT IN (?1) AND substr(key, instr(key, ':') + 1, length(?2)) NOT IN (?2)`).bind(version, m.version || '-'));
-  await env.DB.batch(build);
+  await noteWrites(env, await env.DB.batch(build));
   priceMemo.clear();
   await requestData(env, { admin: true }, null); // refresh over-budget start times against the new prices
   return { ok: true, count, from };
