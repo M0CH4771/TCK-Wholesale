@@ -558,8 +558,10 @@ async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
 }
 async function syncDump(env) {
   const [p, r, a] = await env.DB.batch([env.DB.prepare('SELECT * FROM partners ORDER BY id'), env.DB.prepare('SELECT * FROM requests ORDER BY created_at'), env.DB.prepare('SELECT * FROM acquisitions ORDER BY at')]);
+  let mk = null; try { mk = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
   return {
-    partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT]),
+    markup: mk || DEFAULT_MARKUP,
+    partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT, x.filter || '']),
     requests: r.results.map(x => { const spec = maxSpec(x.max_spec); return [x.id, x.partner_id, x.card_id, x.name, x.number, x.set_code, x.quantity == null ? UNLIMITED_JA : x.quantity, spec ? maxText(spec) : '', STATUS_JA[x.status] || x.status, x.created_at, x.updated_at, x.over_since || ''] }),
     acquisitions: a.results.map(x => [x.id, x.request_id, x.qty, x.unit, x.at, x.fee_pct ?? ''])
   };
@@ -568,10 +570,10 @@ async function syncDump(env) {
 async function syncImport(env, kind, body) {
   if (kind === 'pricelog') { await run(env, `INSERT INTO price_log(card_id,slot,base,prev) SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]') FROM json_each(?1) WHERE true ON CONFLICT(card_id,slot) DO UPDATE SET base=excluded.base, prev=excluded.prev`, body); return { ok: true } }
   const x = JSON.parse(body), s = [];
-  if (kind === 'meta') { for (const [k, v] of Object.entries(x)) if (['from_slot', 'pepper', 'admin_id', 'admin_hash'].includes(k)) s.push(setMeta(env, k, v)) }
+  if (kind === 'meta') { for (const [k, v] of Object.entries(x)) if (['from_slot', 'pepper', 'admin_id', 'admin_hash'].includes(k)) s.push(setMeta(env, k, v)); if (x.markup) { let mk = null; try { mk = markupOk(typeof x.markup === 'string' ? JSON.parse(x.markup) : x.markup) } catch { } if (mk) s.push(setMeta(env, 'markup', JSON.stringify(mk))) } }
   if (kind === 'accounts') {
     s.push(env.DB.prepare('DELETE FROM partners'), env.DB.prepare('DELETE FROM requests'), env.DB.prepare('DELETE FROM acquisitions'), env.DB.prepare('DELETE FROM favorites'));
-    for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at) VALUES(?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso()));
+    for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso(), (f => f ? JSON.stringify(f) : null)(parseFilter(p[7]))));
     for (const r of x.requests) { const spec = maxSpec(r[7]); s.push(env.DB.prepare('INSERT INTO requests(id,partner_id,card_id,name,number,set_code,quantity,max_spec,status,created_at,updated_at,over_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(r[0], r[1], r[2], r[3], r[4], r[5], r[6] === 'UNLIMITED' ? null : Number(r[6]), spec ? JSON.stringify(spec) : String(r[7] ?? ''), r[8], r[9], r[10], r[11] || null)) }
     for (const a of x.acquisitions) s.push(env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(a[0], a[1], Number(a[2]), Number(a[3]), a[4], a[5] === '' || a[5] == null ? null : Number(a[5])));
     for (const f of x.favorites) s.push(env.DB.prepare('INSERT OR REPLACE INTO favorites(partner_id,card_id,active,updated_at) VALUES(?,?,?,?)').bind(f[0], f[1], f[2] ? 1 : 0, f[3] || nowIso()));

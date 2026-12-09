@@ -2,9 +2,10 @@ const P = PropertiesService.getScriptProperties();
 const SOURCE_ID = P.getProperty("SOURCE_ID");
 // The private spreadsheet is for store staff, so sheet names, headings and request status/quantity values are Japanese.
 // Code uses the English keys below; the partner UI and API stay English.
-const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取'};
+const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取',Settings:'設定'};
 const HEADERS = {
-  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）'],
+  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）','表示の絞り込み（JSON）'],
+  Settings:['項目','値'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
   Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時','仲介手数料率（%）'],
   Favorites:['取引先ID','カードID','有効','更新日時'],
@@ -44,7 +45,7 @@ function setup_() {
 function doGet(){return ContentService.createTextOutput('Not found.');}
 function hash_(id,pass){return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(id+'\n'+pass,P.getProperty('PEPPER')));}
 function sheet_(key){return SpreadsheetApp.openById(P.getProperty('DATA_ID')).getSheetByName(SHEETS[key]);}
-function rows_(key){const s=sheet_(key);const v=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,HEADERS[key].length).getValues();if(key==='Requests')v.forEach(r=>{r[6]=qtyIn_(r[6]);r[8]=statusIn_(r[8])});return v;}
+function rows_(key){const s=sheet_(key);ensureGrid_(s,1,HEADERS[key].length);const v=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,HEADERS[key].length).getValues();if(key==='Requests')v.forEach(r=>{r[6]=qtyIn_(r[6]);r[8]=statusIn_(r[8])});return v;}
 // Request quantity/status are stored in Japanese on the sheet and handled as English codes in code (English values are still accepted).
 function statusIn_(v){v=String(v).trim();return Object.keys(STATUS_JA).find(k=>STATUS_JA[k]===v)||v.toUpperCase()}
 function statusOut_(v){return STATUS_JA[v]||v}
@@ -508,7 +509,9 @@ function ensurePushed_(){
 function mirror_(){
   const d=workerFetch_('/sync/dump','get'),date=v=>v?new Date(v):'';
   lock_(()=>{
-    writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6]]),[4,6]);
+    writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6],p[7]||'']),[4,6,8]);
+    // Kept on the Worker only: the markup tiers. Written here so migrateToWorker can restore them.
+    writeTable_('Settings',[['増やす%（JSON）',JSON.stringify(d.markup||DEFAULT_MARKUP)]],[1,2]);
     writeTable_('Requests',d.requests.map(r=>[r[0],r[1],r[2],textCell_(r[3]),textCell_(r[4]),textCell_(r[5]),r[6],r[7],r[8],date(r[9]),date(r[10]),date(r[11])]),[3,4,5,6]);
     writeTable_('Acquisitions',d.acquisitions.map(a=>[a[0],a[1],a[2],a[3],date(a[4]),a[5]]),[]);
     const ps=sheet_('Partners');if(d.partners.length)ps.getRange(2,5,d.partners.length,1).insertCheckboxes();
@@ -569,12 +572,13 @@ function migrateToWorker(){
   }
   for(let i=0;i<log.length;i+=4000)workerFetch_('/sync/import?kind=pricelog','post',JSON.stringify(log.slice(i,i+4000)));
   let from='';try{const c=sheet_('LatestChanges');from=JSON.parse(c.getRange(2,1).getValue()).from||''}catch{}
-  workerFetch_('/sync/import?kind=meta','post',JSON.stringify({pepper:P.getProperty('PEPPER'),admin_id:String(P.getProperty('ADMIN_ID')||'admin').trim().toLowerCase(),admin_hash:P.getProperty('ADMIN_HASH'),from_slot:from}));
+  let markup=null;try{const st=rows_('Settings').find(r=>String(r[0]).indexOf('増やす%')===0);if(st)markup=JSON.parse(String(st[1]))}catch{}
+  workerFetch_('/sync/import?kind=meta','post',JSON.stringify({markup,pepper:P.getProperty('PEPPER'),admin_id:String(P.getProperty('ADMIN_ID')||'admin').trim().toLowerCase(),admin_hash:P.getProperty('ADMIN_HASH'),from_slot:from}));
   const iso=v=>v&&typeof v.getTime==='function'&&!isNaN(v.getTime())?v.toISOString():'';
   const fav=sheet_('Favorites'),favs=fav&&fav.getLastRow()>1?fav.getRange(2,1,fav.getLastRow()-1,4).getValues().filter(f=>f[0]&&f[1]).map(f=>[f[0],String(f[1]),f[2]===true,iso(f[3])]):[];
   const plain=v=>String(v??'').replace(/^'/,'');
   workerFetch_('/sync/import?kind=accounts','post',JSON.stringify({
-    partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6])]),
+    partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6]),String(p[7]||'')]),
     requests:rows_('Requests').filter(r=>r[0]).map(r=>[r[0],r[1],String(r[2]),plain(r[3]),plain(r[4]),plain(r[5]),r[6],r[7],r[8],iso(r[9])||new Date().toISOString(),iso(r[10])||iso(r[9])||new Date().toISOString(),iso(r[11])]),
     acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5])]),
     favorites:favs}));
