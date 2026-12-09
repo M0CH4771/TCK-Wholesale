@@ -18,7 +18,7 @@ const STATUS_JA = {ACTIVE:'有効',PAUSED:'一時停止',CANCELLED:'キャンセ
 const MANIFEST_KEY = 'wholesale_catalog_v4', BACKOFF_KEY = 'wholesale_catalog_backoff_v4';
 const MIN_CATALOG_RATIO = 0.9;   // refuse a refresh that loses more than 10% of the cards
 const REFRESH_BACKOFF_SEC = 300; // wait 5 minutes before retrying a failed/refused refresh
-let REQUEST_IP = '';             // set by doPost from the Worker (trusted only after the API key check)
+             // set by doPost from the Worker (trusted only after the API key check)
 let EXPORT_PENDING = false;      // set when requests, acquisitions, partner rates or base prices change
 // Collection list: written to 「集荷リスト」 here and, when Script property EXPORT_ID is set, to 「卸依頼（自動）」 in that spreadsheet.
 const COLLECTION_SHEET = '集荷リスト', EXPORT_SHEET = '卸依頼（自動）';
@@ -56,57 +56,6 @@ function byId_(a,b){return a.id<b.id?-1:a.id>b.id?1:0}
 // ---------- Accounts and sessions ----------
 // Optional Script property ADMIN_ID renames the administrator login (default "admin"). The admin hash is always tied to "admin".
 function adminId_(){const v=String(P.getProperty('ADMIN_ID')||'admin').trim().toLowerCase();return /^[a-z0-9_-]{1,40}$/.test(v)?v:'admin'}
-// Failed logins are counted per client IP (IPv6 per /64), so nobody can lock another person out from elsewhere.
-function ipBucket_(ip){
-  ip=String(ip||'').trim().toLowerCase();
-  if(!/^[0-9a-f:.]{2,45}$/.test(ip))return 'unknown';
-  if(!ip.includes(':'))return ip;
-  const [head,tail]=ip.split('::'),h=head?head.split(':'):[],t=tail===undefined?[]:tail?tail.split(':'):[];
-  const full=tail===undefined?h:[...h,...Array(Math.max(0,8-h.length-t.length)).fill('0'),...t];
-  return full.slice(0,4).map(x=>x.replace(/^0+(?=.)/,'')||'0').join(':')+'::/64';
-}
-const SESSION24_PREFIX='wholesale_session_v2:';
-const SESSION24_MS=24*60*60*1000;
-function sessionKey_(token){return SESSION24_PREFIX+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,token))}
-function cleanupSessions_(){
-  const now=Date.now();if(now-Number(P.getProperty('wholesale_session_gc')||0)<3600000)return;
-  const all=P.getProperties();
-  Object.keys(all).filter(k=>k.startsWith(SESSION24_PREFIX)).forEach(k=>{try{const r=JSON.parse(all[k]);if(!r.expiresAt||r.expiresAt<=now)P.deleteProperty(k)}catch{P.deleteProperty(k)}});
-  P.setProperty('wholesale_session_gc',String(now))
-}
-function login_(id,password){
-  id=String(id||'').trim().toLowerCase();
-  if(!/^[a-z0-9_-]{1,40}$/.test(id)||typeof password!=='string'||password.length>256)throw new Error('Invalid credentials.');
-  const cache=CacheService.getScriptCache(),ip=ipBucket_(REQUEST_IP),kId='fail:'+id+':'+ip,kIp='failip:'+ip;
-  const nId=Number(cache.get(kId)||0),nIp=Number(cache.get(kIp)||0);
-  if(nId>=8||nIp>=30)throw new Error('Try again later.');
-  const admin=id===adminId_();
-  const partner=admin?null:rows_('Partners').find(r=>r[0]===id&&r[4]===true);
-  const expected=admin?P.getProperty('ADMIN_HASH'):partner?.[2];
-  if(!expected||!eq_(expected,hash_(admin?'admin':id,password))){cache.putAll({[kId]:String(nId+1),[kIp]:String(nIp+1)},900);throw new Error('Invalid credentials.')}
-  cache.remove(kId);cleanupSessions_();
-  const token=Utilities.getUuid()+Utilities.getUuid(),expiresAt=Date.now()+SESSION24_MS;
-  P.setProperty(sessionKey_(token),JSON.stringify({id,expiresAt,credential:expected}));
-  return {token,role:admin?'admin':'partner',name:admin?'Administrator':partner[1],accountId:id,expiresAt};
-}
-function auth_(token,admin=false){
-  if(typeof token!=='string'||!/^[-a-f0-9]{72}$/.test(token))throw new Error('Sign in again.');
-  const key=sessionKey_(token),raw=P.getProperty(key);let record=null,id=null;
-  if(raw){try{record=JSON.parse(raw)}catch{}if(!record?.id||!record.expiresAt||record.expiresAt<=Date.now()){P.deleteProperty(key);throw new Error('Sign in again.')}id=record.id}
-  else {id=CacheService.getScriptCache().get('session:'+token)} // Existing pre-update sessions retain their original expiry.
-  const adminId=adminId_();
-  if(!id||admin&&id!==adminId)throw new Error('Sign in again.');
-  if(id===adminId){
-    if(record&&!eq_(record.credential,P.getProperty('ADMIN_HASH'))){P.deleteProperty(key);throw new Error('Sign in again.')}
-    return {id,admin:true};
-  }
-  const r=rows_('Partners').find(x=>x[0]===id&&x[4]===true);
-  if(!r){if(record)P.deleteProperty(key);throw new Error('Account disabled.')}
-  if(record&&!eq_(record.credential,r[2])){P.deleteProperty(key);throw new Error('Sign in again.')}
-  const rates=ratesOrNull_(r[3]);if(!rates)throw new Error('Account disabled.');   // fix the rate text in 取引先 to re-enable
-  return {id,name:r[1],rates,admin:false};
-}
-function logout_(token){if(typeof token==='string'&&/^[-a-f0-9]{72}$/.test(token)){P.deleteProperty(sessionKey_(token));CacheService.getScriptCache().remove('session:'+token)}}
 function safe_(v){const s=String(v??'');return /^[=+\-@]/.test(s)?"'"+s:s;}
 // For cells formatted as plain text: a lone "-" (a rarity) stays as is.
 function textCell_(v){const s=String(v??'');return /^[=+@]|^-./.test(s)?"'"+s:s;}
@@ -150,30 +99,6 @@ function effectiveMax_(spec,current){
   if(spec.mode==='none')return Infinity;
   if(spec.mode==='fixed')return spec.max;
   return current==null?spec.cap:Math.min(spec.cap,niceCeil_(current*(1+spec.pct/100)));
-}
-// Partner default for cards added to the request list (取引先 F列): "金額 +10%", "追従 +10%（最大 +30%）", "上限なし". Empty = 金額 +0%.
-function parseDefault_(v){
-  const s=String(v??'').trim();
-  if(!s)return {mode:'fixed',pct:0};
-  if(/^(上限なし|なし|none|no\s*limit)$/i.test(s))return {mode:'none'};
-  let m=s.match(/^(?:金額|fixed)?\s*\+?\s*(\d+(?:\.\d+)?)\s*[%％]$/i);if(m)return {mode:'fixed',pct:pct_(m[1])};
-  m=s.match(/^(?:追従|follow)\s*\+?\s*(\d+(?:\.\d+)?)\s*[%％]\s*[（(]?\s*(?:最大|cap|max)\s*\+?\s*(\d+(?:\.\d+)?)\s*[%％]\s*[)）]?$/i);
-  if(m){const pct=pct_(m[1]),capPct=pct_(m[2]);if(capPct<pct)throw new Error('The cap must be at least the follow percentage.');return {mode:'follow',pct,capPct}}
-  throw new Error('Enter a valid default.');
-}
-function defaultInput_(v){
-  if(!v||typeof v!=='object')throw new Error('Enter a valid default.');
-  if(v.mode==='none')return {mode:'none'};
-  if(v.mode==='fixed')return {mode:'fixed',pct:pct_(v.pct)};
-  if(v.mode==='follow'){const pct=pct_(v.pct),capPct=pct_(v.capPct);if(capPct<pct)throw new Error('The cap must be at least the follow percentage.');return {mode:'follow',pct,capPct}}
-  throw new Error('Enter a valid default.');
-}
-function defaultText_(d){return d.mode==='none'?'上限なし':d.mode==='fixed'?'金額 +'+d.pct+'%':'追従 +'+d.pct+'%（最大 +'+d.capPct+'%）'}
-// Turn a "how" (same shape as a partner default) into a request maximum at today's price.
-function specFromDefault_(d,current){
-  if(d.mode==='none')return {mode:'none'};
-  if(d.mode==='fixed')return {mode:'fixed',max:niceCeil_(current*(1+d.pct/100))};
-  return {mode:'follow',pct:d.pct,cap:niceCeil_(current*(1+d.capPct/100))};
 }
 function price_(base,rates){let rate=rates[0].pct;for(const r of rates)if(base>=r.min)rate=r.pct;const p=base*(1+rate/100);const unit=p>=10000?1000:p>=1000?100:p>=100?10:1;const rounded=Math.ceil((p-1e-8)/unit)*unit;const next=rounded>=10000?1000:rounded>=1000?100:rounded>=100?10:1;return Math.ceil(rounded/next)*next;}
 
@@ -283,22 +208,9 @@ function putSnapshotCache_(cache,snap,ttl){
 }
 
 function catalog_(){return catalogSnapshot_().cards;}
-function publicCatalog_(){const snap=catalogSnapshot_();return {version:snap.version,cards:snap.cards.map(({base,...c})=>c)};}
-function catalogRows_(snap,prices){return snap.cards.map((c,i)=>[c.id,c.name,c.number,c.set,c.rarity,c.image,prices[i]])}
 
-function getPrices_(token,version){
-  const u=auth_(token);if(u.admin)throw Error('Partner access required.');
-  const snap=catalogSnapshot_();
-  const prices=snap.cards.map(c=>price_(c.base,u.rates));
-  if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
-  return {version:snap.version,slot:snap.slot,rows:catalogRows_(snap,prices)};
-}
-function catalogStatus_(token){auth_(token,true);if(!P.getProperty('wholesale_export_at'))EXPORT_PENDING=true;return status_(catalogSnapshot_());}
-function refreshCatalog_(token){auth_(token,true);const cache=CacheService.getScriptCache(),target=slot_();return status_(lock_(()=>refreshSnapshot_(cache,target,true)));}
 function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}let exportError=null;try{exportError=JSON.parse(P.getProperty('wholesale_export_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot===current&&!snap.legacy,error,exportAt:P.getProperty('wholesale_export_at')||'',exportError};}
 
-// ---------- Requests ----------
-function submitRequests_(token,items){const u=auth_(token);if(u.admin||!Array.isArray(items)||!items.length||items.length>100)throw new Error('Invalid request.');const map=new Map(catalog_().map(c=>[c.id,c]));const now=new Date();const data=items.map(x=>{const c=map.get(x.id);if(!c)throw new Error('Card unavailable. Refresh the catalog.');const qty=x.quantity==='UNLIMITED'?'UNLIMITED':posInt_(x.quantity,1000000);const max=maxText_(maxInput_(x.max));return [Utilities.getUuid(),u.id,c.id,safe_(c.name),safe_(c.number),safe_(c.set),qtyOut_(qty),max,statusOut_('ACTIVE'),now,now];});EXPORT_PENDING=true;return lock_(()=>{const s=sheet_('Requests'),start=s.getLastRow()+1;ensureGrid_(s,start+data.length-1,11);s.getRange(start,3,data.length,4).setNumberFormat('@');s.getRange(start,1,data.length,11).setValues(data);return data.length;});}
 function buyCap_(maximum,rates){
   let best=0;
   for(let i=0;i<rates.length;i++){
@@ -322,54 +234,8 @@ function data_(u){
   return {id:r[0],cardId:r[2],partner:u.admin?r[1]:undefined,partnerName:u.admin?(partner?.[1]||r[1]):undefined,name:r[3],number:r[4],set:r[5],image:c?.image||'',rarity:c?.rarity||'',quantity:r[6],max:noLimit?null:eff,maxSpec:spec,maxInvalid:!spec,overBy:status==='Over Budget'?current-eff:0,current,status,rawStatus:r[8],collected,remaining:r[6]==='UNLIMITED'?'UNLIMITED':Math.max(0,r[6]-collected),base:u.admin?c?.base:undefined,buyCap:u.admin&&rates?(noLimit?null:buyCap_(eff,rates)):undefined,eligible:u.admin?Boolean(partner?.[4]===true&&r[8]==='ACTIVE'&&(r[6]==='UNLIMITED'||collected<r[6])):undefined,created:new Date(r[9]).toISOString(),overSince:status==='Over Budget'&&r[11] instanceof Date&&!isNaN(r[11])?r[11].toISOString():null,feePct:u.admin?partnerFee:undefined,fee:u.admin?Math.floor(a.reduce((sum,x)=>sum+x[2]*x[3]*(x[5]===''||x[5]==null?partnerFee:feePct_(x[5]))/100,0)+1e-9):undefined,acquisitions:a.map(x=>({quantity:x[2],price:x[3],date:new Date(x[4]).toISOString()})),total:a.reduce((sum,x)=>sum+x[2]*x[3],0)};
  });
 }
-function listRequests_(token){return data_(auth_(token));}
-function updateRequest_(token,id,quantity,max,status){const u=auth_(token);EXPORT_PENDING=true;return lock_(()=>{const rows=rows_('Requests');const i=rows.findIndex(r=>r[0]===id&&(u.admin||r[1]===u.id));if(i<0)throw new Error('Request not found.');const r=rows[i];const collected=rows_('Acquisitions').filter(a=>a[1]===id).reduce((s,a)=>s+a[2],0);if(r[8]==='CANCELLED'||r[6]!=='UNLIMITED'&&collected>=r[6])throw new Error('Request is closed.');const qty=quantity==='UNLIMITED'?'UNLIMITED':posInt_(quantity,1000000);if(qty!=='UNLIMITED'&&qty<collected)throw new Error('Quantity cannot be below collected quantity.');if(!['ACTIVE','PAUSED','CANCELLED'].includes(status))throw new Error('Invalid status.');sheet_('Requests').getRange(i+2,7,1,3).setValues([[qtyOut_(qty),maxText_(maxInput_(max)),statusOut_(status)]]);sheet_('Requests').getRange(i+2,11).setValue(new Date());return true;});}
-function recordAcquisition_(token,id,qty,unit){auth_(token,true);qty=posInt_(qty,1000000);unit=posInt_(unit);EXPORT_PENDING=true;addAcquisition_(id,qty,unit,new Date());return true;}
-function currentPrice_(cardId,partnerId){const c=catalog_().find(x=>x.id===cardId),p=rows_('Partners').find(x=>x[0]===partnerId),rates=p?ratesOrNull_(p[3]):null;return c&&rates?price_(c.base,rates):null}
-function addAcquisition_(id,qty,unit,when){const pre=rows_('Requests').find(x=>x[0]===id),current=pre?currentPrice_(pre[2],pre[1]):null;return lock_(()=>{const r=rows_('Requests').find(x=>x[0]===id);if(!r||r[8]!=='ACTIVE')throw new Error('Request is not active.');const collected=rows_('Acquisitions').filter(x=>x[1]===id).reduce((s,x)=>s+Number(x[2]||0),0);if(r[6]!=='UNLIMITED'&&collected+qty>r[6])throw new Error('Quantity exceeds request.');if(unit>effectiveMax_(maxSpec_(r[7]),current))throw new Error('Price exceeds maximum.');const fee=feePct_(rows_('Partners').find(p=>p[0]===r[1])?.[6]);sheet_('Acquisitions').appendRow([Utilities.getUuid(),id,qty,unit,when,fee]);return {name:String(r[3]).replace(/^'/,'')};});}
-function listPartners_(token){auth_(token,true);return rows_('Partners').filter(r=>r[0]).map(r=>({id:r[0],name:r[1],rates:ratesOrNull_(r[3])||[{min:0,pct:0}],active:r[4]===true,feePct:feePct_(r[6])}));}
-function savePartner_(token,input){auth_(token,true);const id=String(input.id||'').trim().toLowerCase();if(!/^[a-z0-9_-]{1,40}$/.test(id)||id==='admin'||id===adminId_())throw new Error('Invalid partner ID.');const name=String(input.name||'').trim();if(!name||name.length>100)throw new Error('Enter partner name.');const rates=rates_(input.rates);let fee=null;if(input.feePct!==undefined&&input.feePct!==null&&input.feePct!==''){fee=Number(input.feePct);if(!Number.isFinite(fee)||fee<0||fee>100||Math.round(fee*100)!==fee*100)throw new Error('Enter a valid percentage.')}EXPORT_PENDING=true;return lock_(()=>{const all=rows_('Partners');const i=all.findIndex(x=>x[0]===id);const pass=String(input.password||'');if((i<0||pass)&&pass.length<8)throw new Error('Password must have at least 8 characters.');if(pass.length>256)throw new Error('Password too long.');const row=[id,safe_(name),pass?hash_(id,pass):all[i][2],formatRates_(rates),!!input.active];const s=sheet_('Partners'),at=i<0?s.getLastRow()+1:i+2;ensureGrid_(s,at,5);s.getRange(at,4).setNumberFormat('@');s.getRange(at,1,1,5).setValues([row]);s.getRange(at,5).insertCheckboxes();if(fee!==null||i<0){ensureGrid_(s,at,7);s.getRange(at,7).setValue(fee??DEFAULT_FEE_PCT)}return true;});}
 
 
-// ---------- Partner settings, bulk maximum update, notifications ----------
-function partnerRow_(id){const all=rows_('Partners'),i=all.findIndex(r=>r[0]===id);return i<0?null:{i,row:all[i]}}
-function getSettings_(token){const u=partnerOnly_(token),p=partnerRow_(u.id);let d;try{d=parseDefault_(p?.row[5])}catch{d={mode:'fixed',pct:0}}return {defaultMax:d}}
-function saveSettings_(token,input){const u=partnerOnly_(token),d=defaultInput_(input?.defaultMax);return lock_(()=>{const p=partnerRow_(u.id);if(!p)throw new Error('Account disabled.');const s=sheet_('Partners');ensureGrid_(s,p.i+2,6);s.getRange(p.i+2,6).setValue(defaultText_(d));return {defaultMax:d}})}
-// how: {mode:'fixed',pct} → today's price +pct%; {mode:'follow',pct,capPct}; {mode:'none'}
-function raiseMax_(token,ids,how){
-  const u=auth_(token);
-  if(!Array.isArray(ids)||!ids.length||ids.length>500||ids.some(x=>typeof x!=='string'))throw new Error('Invalid request.');
-  const d=defaultInput_(how),want=new Set(ids),cards=new Map(catalog_().map(c=>[c.id,c]));
-  const partners=new Map(rows_('Partners').map(r=>[r[0],ratesOrNull_(r[3])]));
-  EXPORT_PENDING=true;
-  return lock_(()=>{
-    const s=sheet_('Requests'),rows=rows_('Requests'),acq=rows_('Acquisitions'),now=new Date();let n=0;
-    rows.forEach((r,i)=>{
-      if(!want.has(r[0])||!u.admin&&r[1]!==u.id||r[8]==='CANCELLED')return;
-      const collected=acq.filter(a=>a[1]===r[0]).reduce((t,a)=>t+Number(a[2]||0),0);
-      if(r[6]!=='UNLIMITED'&&collected>=r[6])return;
-      const c=cards.get(r[2]),rates=u.admin?partners.get(r[1]):u.rates;if(!c||!rates)return;
-      const spec=specFromDefault_(d,price_(c.base,rates));
-      s.getRange(i+2,8).setValue(maxText_(spec));s.getRange(i+2,11).setValue(now);n++;
-    });
-    return n;
-  });
-}
-// Requests whose state changed between the previous and the latest price import (Collecting <-> Over Budget).
-function notifications_(token){
-  const u=partnerOnly_(token),snap=catalogSnapshot_(),s=sheet_('LatestChanges'),none={slot:snap.slot,since:null,items:[]};
-  if(!s||s.getLastRow()<2)return none;
-  const rows=s.getRange(2,1,s.getLastRow()-1,3).getValues();let meta;try{meta=JSON.parse(rows[0][0])}catch{return none}
-  if(meta.to!==snap.slot)return none;
-  const before=new Map(rows.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(r=>[String(r[0]),r[1]]));
-  const items=[];
-  for(const r of data_(u)){
-    if(r.rawStatus!=='ACTIVE'||!['Collecting','Over Budget'].includes(r.status)||!before.has(r.cardId)||!r.maxSpec)continue;
-    const prev=price_(before.get(r.cardId),u.rates),prevEff=effectiveMax_(r.maxSpec,prev),wasOver=prevEff!==Infinity&&prev>prevEff,isOver=r.status==='Over Budget';
-    if(wasOver!==isOver)items.push({id:r.id,cardId:r.cardId,name:r.name,number:r.number,set:r.set,image:r.image,from:wasOver?'Over Budget':'Collecting',to:r.status,previous:prev,current:r.current,max:r.max});
-  }
-  return {slot:snap.slot,since:meta.from||null,items};
-}
 
 // ---------- Sheet helpers ----------
 function ensureTable_(key){
@@ -380,25 +246,7 @@ function ensureTable_(key){
  return s;
 }
 function ensureGrid_(s,rows,cols){if(rows>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),rows-s.getMaxRows());if(cols>s.getMaxColumns())s.insertColumnsAfter(s.getMaxColumns(),cols-s.getMaxColumns())}
-function partnerOnly_(token){const u=auth_(token);if(u.admin)throw Error('Partner access required.');return u}
-function getFavorites_(token){
- const u=partnerOnly_(token),s=sheet_('Favorites');if(!s||s.getLastRow()<2)return {accountId:u.id,ids:[]};
- return {accountId:u.id,ids:s.getRange(2,1,s.getLastRow()-1,4).getValues().filter(x=>x[0]===u.id&&x[2]===true).map(x=>x[1])};
-}
-function setFavorite_(token,id,active){
- const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000||typeof active!=='boolean')throw Error('Invalid request.');
- if(active&&!catalog_().some(c=>c.id===id))throw Error('Card unavailable. Refresh the catalog.');
- return lock_(()=>{const s=ensureTable_('Favorites');const rows=s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,4).getValues();const i=rows.findIndex(x=>x[0]===u.id&&x[1]===id);if(i>=0)s.getRange(i+2,3,1,2).setValues([[active,new Date()]]);else if(active){ensureGrid_(s,s.getLastRow()+1,4);s.appendRow([u.id,id,true,new Date()])}return true});
-}
-function previewPrices_(token,partnerId,version){
- auth_(token,true);const p=rows_('Partners').find(r=>r[0]===partnerId);if(!p)throw Error('Request not found.');
- const snap=catalogSnapshot_(),rates=parseRates_(p[3]),prices=snap.cards.map(c=>price_(c.base,rates));
- if(version===snap.version)return {version:snap.version,slot:snap.slot,prices};
- return {version:snap.version,slot:snap.slot,rows:catalogRows_(snap,prices)};
-}
 function slot_(now=new Date()){const day=Utilities.formatDate(now,'Asia/Tokyo','yyyy-MM-dd'),hour=Number(Utilities.formatDate(now,'Asia/Tokyo','HH'));return day+(hour<12?' 00:00':' 12:00')}
-// The `count` slots before `current`, oldest first.
-function recentSlots_(current,count){const out=[];let [d,t]=current.split(' ');for(let i=0;i<count;i++){if(t==='12:00')t='00:00';else{t='12:00';const x=new Date(d+'T00:00:00Z');x.setUTCDate(x.getUTCDate()-1);d=x.toISOString().slice(0,10)}out.push(d+' '+t)}return out.reverse()}
 
 // ---------- Price history (changes only) ----------
 // PriceLog keeps one row per card and slot only when the base price changed (0 = removed from the catalog),
@@ -435,33 +283,7 @@ function latestLogged_(s,slot){
   }
   return {before,from};
 }
-// One card's logged changes [[slot, base], ...] oldest first. TextFinder avoids reading the whole log.
-function loggedPrices_(id){
-  const s=sheet_('PriceLog');if(!s||s.getLastRow()<2)return [];
-  const found=s.getRange(2,2,s.getLastRow()-1,1).createTextFinder(id).matchCase(true).matchEntireCell(true).findAll();
-  if(!found.length)return [];
-  const rows=found.map(r=>r.getRow()),lo=Math.min(...rows),hi=Math.max(...rows);
-  const slots=s.getRange(lo,1,hi-lo+1,1).getDisplayValues(),vals=s.getRange(lo,2,hi-lo+1,2).getValues();
-  return vals.map((r,i)=>[slots[i][0],String(r[0]),r[1]]).filter(r=>r[1]===id&&r[0]&&Number.isFinite(r[2])).map(r=>[r[0],r[2]]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
-}
 
-function priceChanges_(token){
- const u=partnerOnly_(token),snap=catalogSnapshot_(),s=sheet_('LatestChanges');
- if(!s||s.getLastRow()<2)return {date:null,changes:[]};
- const rows=s.getRange(2,1,s.getLastRow()-1,3).getValues();let meta;try{meta=JSON.parse(rows[0][0])}catch{return {date:null,changes:[]}}
- if(meta.to!==snap.slot)return {date:null,changes:[]};
- const before=new Map(rows.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(r=>[String(r[0]),r[1]]));
- const changes=snap.cards.flatMap(c=>{const previous=before.get(c.id);if(previous===undefined)return [];const b=price_(previous,u.rates),now=price_(c.base,u.rates);if(b===now)return [];return [{id:c.id,name:c.name,number:c.number,set:c.set,image:c.image,rarity:c.rarity,before:b,now,delta:now-b}]});
- return {date:meta.from||null,changes};
-}
-function cardHistory_(token,id){
- const u=partnerOnly_(token);if(typeof id!=='string'||id.length>2000)throw Error('Invalid request.');
- const snap=catalogSnapshot_(),card=snap.cards.find(c=>c.id===id);if(!card)throw Error('Card unavailable. Refresh the catalog.');
- const entries=loggedPrices_(id),points=[];let j=0,last=null;
- // Each slot shows the price in force at that time (the latest change at or before it).
- for(const slot of recentSlots_(snap.slot,800)){while(j<entries.length&&entries[j][0]<=slot){last=entries[j][1];j++}if(last>0)points.push({date:slot,price:price_(last,u.rates)})}
- points.push({date:snap.slot,price:price_(card.base,u.rates)});return {name:card.name,points};
-}
 
 // ---------- Collection list export ----------
 // One row per card with open requests (active partner, status 有効, quantity left): what to buy and the highest buy price
@@ -488,19 +310,11 @@ function writeCollection_(s,rows,stamp){
   const last=s.getLastRow();if(last>=3)s.getRange(3,1,last-2,n).clearContent();
   if(rows.length){s.getRange(3,1,rows.length,6).setNumberFormat('@');s.getRange(3,11,rows.length,2).setNumberFormat('@');s.getRange(3,1,rows.length,n).setValues(rows.map(r=>[String(r[0]),...r.slice(1)]))}
 }
-// 発注依頼 L: when each request was first seen over its maximum (cleared when it is back within budget, paused or closed).
-function syncOverSince_(list){
-  const s=sheet_('Requests'),n=s.getLastRow()-1;if(n<1)return;
-  const ids=s.getRange(2,1,n,1).getValues(),cur=s.getRange(2,12,n,1).getValues(),over=new Set(list.filter(r=>r.status==='Over Budget').map(r=>r.id)),now=new Date();
-  let changed=false;
-  const next=ids.map(([id],i)=>{const v=cur[i][0],want=!!id&&over.has(id),has=v instanceof Date&&!isNaN(v);if(want&&!has){changed=true;return [now]}if(!want&&v!==''){changed=true;return ['']}return [v]});
-  if(changed)s.getRange(2,12,n,1).setNumberFormat('yyyy/mm/dd hh:mm').setValues(next);
-}
 function collectionSheet_(book,name){let s=book.getSheetByName(name);if(!s){s=book.insertSheet(name);s.setFrozenRows(2)}return s}
 function exportCollection_(){
   try{
     lock_(()=>{
-      const list=data_({admin:true});syncOverSince_(list);
+      const list=data_({admin:true});
       const rows=collectionRows_(list),stamp=Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm');
       writeCollection_(collectionSheet_(SpreadsheetApp.openById(P.getProperty('DATA_ID')),COLLECTION_SHEET),rows,stamp);
       const ext=P.getProperty('EXPORT_ID');
@@ -605,81 +419,108 @@ function migrateFee_(){
 }
 function migrateAll_(){migrateSheetNames_();migrateRates_();migratePartnerDefaults_();migrateFee_();}
 
-// ---------- Spreadsheet-side management (installable triggers) ----------
-// Run installTriggers once from the Apps Script editor. It adds: an edit trigger and a change trigger on the
-// private spreadsheet, and a 10-minute timer. Handler names have no trailing underscore because triggers call them by name;
-// no HtmlService page is served, so they cannot be called from a browser.
-const ENTRY_FIRST_ROW = 4, ENTRY_ROWS = 50;
-function installTriggers(){
-  const handlers=['onSheetEdit','onSheetChange','periodicSync'];
-  ScriptApp.getProjectTriggers().filter(t=>handlers.includes(t.getHandlerFunction())).forEach(t=>ScriptApp.deleteTrigger(t));
-  const id=P.getProperty('DATA_ID');
-  ScriptApp.newTrigger('onSheetEdit').forSpreadsheet(id).onEdit().create();
-  ScriptApp.newTrigger('onSheetChange').forSpreadsheet(id).onChange().create();
-  ScriptApp.newTrigger('periodicSync').timeBased().everyMinutes(10).create();
-  periodicSync();
-  console.log('Triggers installed: '+ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(', '));
+// ---------- Cloudflare Worker sync ----------
+// The site and the API run on the Cloudflare Worker (data in D1). This project only:
+//   1. reads the source price sheet at 00:00 / 12:00 JST and pushes the cards to the Worker (pushCatalog_),
+//   2. copies partners / requests / acquisitions from the Worker to this spreadsheet and writes the collection
+//      lists (mirror_), after every change on the site (the Worker calls doPost 'mirror') and every 10 minutes.
+// The sheets are a read-only copy: changes are made in the admin screen of the site.
+const WORKER_URL = 'https://tck-wholesale-api.sengoku-akb.workers.dev';
+function workerFetch_(path,method,body){
+  const r=UrlFetchApp.fetch(WORKER_URL+path,{method:method||'get',headers:{'X-Sync-Key':P.getProperty('API_KEY')},contentType:'text/plain; charset=utf-8',payload:body,muteHttpExceptions:true});
+  let x;try{x=JSON.parse(r.getContentText())}catch{x=null}
+  if(r.getResponseCode()!==200||!x||x.ok===false)throw Error('Worker '+path+' failed ('+r.getResponseCode()+'): '+String(x?.error||r.getContentText()).slice(0,200));
+  return x;
 }
-function onSheetEdit(e){
-  try{
-    migrateAll_();
-    const range=e.range,s=range.getSheet(),name=s.getName(),row=range.getRow(),col=range.getColumn(),rows=range.getNumRows(),cols=range.getNumColumns();
-    if(name===SHEETS.Entry){
-      for(let r=Math.max(row,ENTRY_FIRST_ROW);r<row+rows;r++){
-        if(col<=1&&col+cols-1>=1)s.getRange(r,6).setValue('');
-        if(col<=5&&col+cols-1>=5&&s.getRange(r,5).getValue()===true)commitEntryRow_(s,r);
-      }
-      return;
-    }
-    if(name===SHEETS.PriceView){
-      if(row===1&&col<=3&&col+cols-1>=2){renderPriceView_(s);s.getRange(1,3).setValue(false)}
-      return;
-    }
-    if(name===SHEETS.Requests&&row+rows-1>=2&&col<=9&&col+cols-1>=7){
-      const first=Math.max(row,2),n=row+rows-first,now=new Date();
-      s.getRange(first,11,n,1).setValues(Array.from({length:n},()=>[now]));
-    }
-    if([SHEETS.Requests,SHEETS.Acquisitions,SHEETS.Partners].includes(name)){exportCollection_();writeStatus_()}
-  }catch(err){console.error('onSheetEdit: '+(err?.stack||err))}
+// Sends the snapshot when the Worker has a different version. quiet=true (first import) skips the price change log.
+function pushCatalog_(snap,quiet){
+  const state=workerFetch_('/sync/state','get');
+  if(state.version===snap.version)return false;
+  const q='?slot='+encodeURIComponent(snap.slot)+'&version='+encodeURIComponent(snap.version)+(quiet?'&quiet=1':'');
+  const rows=snap.cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.base]);
+  for(let i=0;i<rows.length;i+=1500)workerFetch_('/sync/cards'+q,'post',JSON.stringify(rows.slice(i,i+1500)));
+  workerFetch_('/sync/commit'+q,'post',JSON.stringify(rows.map(r=>r[0])));
+  return true;
 }
-function onSheetChange(e){
-  try{if(['REMOVE_ROW','INSERT_ROW','REMOVE_GRID','INSERT_GRID','OTHER'].includes(e?.changeType)){migrateAll_();exportCollection_();writeStatus_()}}
-  catch(err){console.error('onSheetChange: '+(err?.stack||err))}
+function reportMeta_(x){try{workerFetch_('/sync/meta','post',JSON.stringify(x))}catch(err){console.error('reportMeta_: '+err)}}
+function ensurePushed_(){
+  try{pushCatalog_(catalogSnapshot_(),false);if(P.getProperty('wholesale_catalog_error'))reportMeta_({catalog_error:JSON.parse(P.getProperty('wholesale_catalog_error'))})}
+  catch(err){console.error('Catalog push failed: '+err);reportMeta_({catalog_error:{at:new Date().toISOString(),message:('Cloudflareへの送信に失敗: '+String(err?.message||err)).slice(0,300)}})}
+}
+// Copy the Worker's data into 取引先 / 発注依頼 / 確保記録, then rewrite 集荷リスト and TCK買取管理「卸依頼（自動）」.
+function mirror_(){
+  const d=workerFetch_('/sync/dump','get'),date=v=>v?new Date(v):'';
+  lock_(()=>{
+    writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6]]),[4,6]);
+    writeTable_('Requests',d.requests.map(r=>[r[0],r[1],r[2],textCell_(r[3]),textCell_(r[4]),textCell_(r[5]),r[6],r[7],r[8],date(r[9]),date(r[10]),date(r[11])]),[3,4,5,6]);
+    writeTable_('Acquisitions',d.acquisitions.map(a=>[a[0],a[1],a[2],a[3],date(a[4]),a[5]]),[]);
+    const ps=sheet_('Partners');if(d.partners.length)ps.getRange(2,5,d.partners.length,1).insertCheckboxes();
+    SpreadsheetApp.flush();
+  });
+  exportCollection_();writeStatus_();
+  reportMeta_({export_at:P.getProperty('wholesale_export_at')||null,export_error:JSON.parse(P.getProperty('wholesale_export_error')||'null')});
+}
+// textCols: 1-based columns stored as plain text.
+function writeTable_(key,rows,textCols){
+  const s=ensureTable_(key),n=HEADERS[key].length,old=s.getLastRow()-1;
+  ensureGrid_(s,rows.length+1,n);
+  s.getRange(1,1,1,n).setValues([HEADERS[key]]);
+  if(old>rows.length)s.getRange(rows.length+2,1,old-rows.length,n).clearContent().clearDataValidations();
+  if(rows.length){for(const c of textCols)s.getRange(2,c,rows.length,1).setNumberFormat('@');s.getRange(2,1,rows.length,n).setValues(rows)}
 }
 function periodicSync(){
-  try{migrateAll_();catalogSnapshot_();exportCollection_();writeStatus_()}
+  try{migrateAll_();ensurePushed_();mirror_()}
   catch(err){console.error('periodicSync: '+(err?.stack||err))}
 }
-const ENTRY_MESSAGES = {'Request is not active.':'この依頼は「有効」ではありません（一時停止・キャンセル・確保完了）','Quantity exceeds request.':'依頼の残り枚数を超えています','Price exceeds maximum.':'上限単価を超えています','Enter a valid positive integer.':'枚数と単価は1以上の整数で入力してください'};
-// 確保入力: A 依頼（選択）, B 枚数, C 確定単価, D 確保日時（空なら今）, E 記録する, F 結果
-function commitEntryRow_(s,row){
-  const [label,qty,unit,date]=s.getRange(row,1,1,4).getValues()[0];
-  try{
-    const m=String(label).match(/#([0-9A-Za-z-]+)\s*$/);if(!m)throw Error('依頼を選んでください');
-    const q=posInt_(qty,1000000),u=posInt_(unit),when=date instanceof Date&&!isNaN(date)?date:new Date();
-    const info=addAcquisition_(m[1],q,u,when);
-    s.getRange(row,1,1,5).setValues([['','','','',false]]);
-    s.getRange(row,6).setValue('✓ '+Utilities.formatDate(new Date(),'Asia/Tokyo','MM/dd HH:mm')+' 記録しました：'+info.name+' '+q+'枚 ¥'+u.toLocaleString('ja-JP'));
-    exportCollection_();writeStatus_();
-  }catch(err){
-    const msg=String(err?.message||err);
-    s.getRange(row,5).setValue(false);
-    s.getRange(row,6).setValue('✗ '+(ENTRY_MESSAGES[msg]||msg));
-  }
+// Run once from the editor: keeps only the 10-minute timer (the sheets are no longer edited by hand).
+function installTriggers(){
+  ScriptApp.getProjectTriggers().filter(t=>['onSheetEdit','onSheetChange','periodicSync'].includes(t.getHandlerFunction())).forEach(t=>ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('periodicSync').timeBased().everyMinutes(10).create();
+  console.log('Triggers: '+ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(', '));
 }
-// 取引先別の卸価格: B1 取引先ID, C1 再表示. Row 3 headings, data from row 4.
-function renderPriceView_(s){
-  const pid=String(s.getRange(1,2).getValue()||'').trim(),width=7,last=s.getLastRow();
-  if(last>=4)s.getRange(4,1,last-3,width).clearContent();
-  if(!pid){s.getRange(1,4).setValue('取引先IDを選ぶと一覧が出ます');return}
-  const p=rows_('Partners').find(r=>r[0]===pid);
-  if(!p){s.getRange(1,4).setValue('取引先「'+pid+'」は登録されていません');return}
-  const rates=ratesOrNull_(p[3]);
-  if(!rates){s.getRange(1,4).setValue('取引先「'+p[1]+'」の上乗せ率の書き方が正しくありません（取引先シートを確認）');return}
-  const snap=catalogSnapshot_(),rows=snap.cards.map(c=>[String(c.id).replace(/^cr/,''),textCell_(c.name),textCell_(c.number),textCell_(c.set),textCell_(c.rarity),c.base,price_(c.base,rates)]).sort((a,b)=>b[6]-a[6]);
-  ensureGrid_(s,rows.length+3,width);
-  if(rows.length){s.getRange(4,1,rows.length,5).setNumberFormat('@');s.getRange(4,1,rows.length,width).setValues(rows)}
-  s.getRange(1,4).setValue(p[1]+'（上乗せ率 '+formatRates_(rates)+'）の卸価格：'+snap.slot+' 時点・'+rows.length+'件（'+Utilities.formatDate(new Date(),'Asia/Tokyo','MM/dd HH:mm')+' 表示）');
+// Old installable triggers may still call these until installTriggers is run again.
+function onSheetEdit(){}
+function onSheetChange(){}
+// Called only by the Worker with the API key.
+function doPost(e){
+  const json=x=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
+  try{
+    const x=JSON.parse(e?.postData?.contents||'{}'),expected=P.getProperty('API_KEY');
+    if(!expected||expected.length<32||typeof x.key!=='string'||!eq_(x.key,expected))return json({ok:false,error:'Invalid request.'});
+    migrateAll_();
+    if(x.action==='mirror'){mirror_();return json({ok:true})}
+    if(x.action==='refreshCatalog'){
+      const cache=CacheService.getScriptCache(),snap=lock_(()=>refreshSnapshot_(cache,slot_(),true));
+      pushCatalog_(snap,false);mirror_();
+      return json({ok:true,result:status_(snap)});
+    }
+    return json({ok:false,error:'Invalid request.'});
+  }catch(err){console.error('doPost: '+(err?.stack||err));return json({ok:false,error:String(err?.message||err).slice(0,300)})}
+}
+// One-time move of the spreadsheet data to the Worker (run from the editor). Safe to run again: accounts are replaced.
+function migrateToWorker(){
+  migrateAll_();
+  const snap=catalogSnapshot_();
+  pushCatalog_(snap,true);
+  const s=sheet_('PriceLog'),n=s.getLastRow()-1,log=[];
+  if(n>0){
+    const slots=s.getRange(2,1,n,1).getDisplayValues(),v=s.getRange(2,2,n,2).getValues(),last=new Map();
+    v.map((r,i)=>[String(r[0]),slots[i][0],r[1]]).filter(r=>r[0]&&r[1]&&Number.isFinite(r[2])).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:a[1]<b[1]?-1:a[1]>b[1]?1:0)
+      .forEach(([id,slot,base])=>{log.push([id,slot,base,last.has(id)?last.get(id):null]);last.set(id,base)});
+  }
+  for(let i=0;i<log.length;i+=4000)workerFetch_('/sync/import?kind=pricelog','post',JSON.stringify(log.slice(i,i+4000)));
+  let from='';try{const c=sheet_('LatestChanges');from=JSON.parse(c.getRange(2,1).getValue()).from||''}catch{}
+  workerFetch_('/sync/import?kind=meta','post',JSON.stringify({pepper:P.getProperty('PEPPER'),admin_id:String(P.getProperty('ADMIN_ID')||'admin').trim().toLowerCase(),admin_hash:P.getProperty('ADMIN_HASH'),from_slot:from}));
+  const iso=v=>v&&typeof v.getTime==='function'&&!isNaN(v.getTime())?v.toISOString():'';
+  const fav=sheet_('Favorites'),favs=fav&&fav.getLastRow()>1?fav.getRange(2,1,fav.getLastRow()-1,4).getValues().filter(f=>f[0]&&f[1]).map(f=>[f[0],String(f[1]),f[2]===true,iso(f[3])]):[];
+  const plain=v=>String(v??'').replace(/^'/,'');
+  workerFetch_('/sync/import?kind=accounts','post',JSON.stringify({
+    partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6])]),
+    requests:rows_('Requests').filter(r=>r[0]).map(r=>[r[0],r[1],String(r[2]),plain(r[3]),plain(r[4]),plain(r[5]),r[6],r[7],r[8],iso(r[9])||new Date().toISOString(),iso(r[10])||iso(r[9])||new Date().toISOString(),iso(r[11])]),
+    acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5])]),
+    favorites:favs}));
+  mirror_();
+  console.log('Moved to the Worker: '+snap.cards.length+' cards, '+log.length+' price log rows');
 }
 function writeStatus_(){
   try{
@@ -692,7 +533,7 @@ function writeStatus_(){
       ['価格の取り込み時点',st.slot],
       ['現在の時点',st.current],
       ['取り込み件数',st.count],
-      ['取り込みの状態',st.upToDate?'最新':'保留中（管理画面「卸価格確認」の「今すぐ取り込む」で反映できます）'],
+      ['取り込みの状態',st.upToDate?'最新':'保留中（管理画面「ダッシュボード」の「今すぐ取り込む」で反映できます）'],
       ['直近の取り込みエラー',st.error?fmt(st.error.at)+' '+st.error.message:'なし'],
       ['集荷リストの最終書き出し',st.exportAt||'まだありません'],
       ['書き出しエラー',st.exportError?fmt(st.exportError.at)+' '+st.exportError.message:'なし']];
@@ -701,24 +542,3 @@ function writeStatus_(){
   }catch(err){console.error('writeStatus_: '+err)}
 }
 
-// JSON API for the Cloudflare Worker (key API_KEY) and the GitHub Actions catalog sync (key CATALOG_KEY).
-function doPost(e){
-  const json=(x)=>ContentService.createTextOutput(JSON.stringify(x)).setMimeType(ContentService.MimeType.JSON);
-  const allowed={publicCatalog:[publicCatalog_,0],getPrices:[getPrices_,2],getFavorites:[getFavorites_,1],setFavorite:[setFavorite_,3],previewPrices:[previewPrices_,3],priceChanges:[priceChanges_,1],cardHistory:[cardHistory_,2],login:[login_,2],logout:[logout_,1],submitRequests:[submitRequests_,2],listRequests:[listRequests_,1],updateRequest:[updateRequest_,5],recordAcquisition:[recordAcquisition_,4],listPartners:[listPartners_,1],savePartner:[savePartner_,2],catalogStatus:[catalogStatus_,1],refreshCatalog:[refreshCatalog_,1],getSettings:[getSettings_,1],saveSettings:[saveSettings_,2],raiseMax:[raiseMax_,3],notifications:[notifications_,1]};
-  try{
-    if(!e?.postData?.contents||e.postData.contents.length>140000)return json({ok:false,error:'Invalid request.'});
-    const x=JSON.parse(e.postData.contents);
-    if(!x||typeof x.action!=='string'||!Object.prototype.hasOwnProperty.call(allowed,x.action)||!Array.isArray(x.args)||x.args.length!==allowed[x.action][1])return json({ok:false,error:'Invalid request.'});
-    const expected=P.getProperty(x.action==='publicCatalog'?'CATALOG_KEY':'API_KEY');
-    if(!expected||expected.length<32||typeof x.key!=='string'||!eq_(x.key,expected))return json({ok:false,error:'Invalid request.'});
-    REQUEST_IP=typeof x.ip==='string'?x.ip.slice(0,64):'';
-    migrateAll_();
-    const result=allowed[x.action][0].apply(null,x.args);
-    if(EXPORT_PENDING){exportCollection_();writeStatus_()}   // after the change is saved; a failed export never fails the request
-    return json({ok:true,result:result===undefined?null:result});
-  }catch(err){
-    const msg=String(err?.message||'Request failed.');
-    const publicErrors=new Set(['Invalid credentials.','Try again later.','Sign in again.','Account disabled.','Enter a valid positive integer.','At least one rate is required.','Rates must begin at 0 with increasing minimum prices and 0–1000% markup.','Partner access required.','Invalid request.','Card unavailable. Refresh the catalog.','Request not found.','Request is closed.','Quantity cannot be below collected quantity.','Invalid status.','Request is not active.','Quantity exceeds request.','Price exceeds maximum.','Invalid partner ID.','Enter partner name.','Password must have at least 8 characters.','Password too long.','Enter a valid percentage.','Enter a valid maximum price.','Enter a valid default.','The cap must be at least the follow percentage.']);
-    return json({ok:false,error:publicErrors.has(msg)?msg:'Request failed. Please try again.'});
-  }
-}
