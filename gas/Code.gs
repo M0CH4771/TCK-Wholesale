@@ -120,9 +120,13 @@ const DEFAULT_MARKUP = [{min:0,pct:10}];
 function markupTiers_(){
   const cache=CacheService.getScriptCache(),hit=cache.get('wholesale_markup_v1');
   if(hit){try{return JSON.parse(hit)}catch{}}
-  const x=workerFetch_('/sync/state','get');
-  const t=Array.isArray(x.markup)&&x.markup.length&&x.markup.every(r=>Number.isSafeInteger(r.min)&&Number.isFinite(r.pct))?x.markup:DEFAULT_MARKUP;
-  cache.put('wholesale_markup_v1',JSON.stringify(t),30);return t;
+  const ok=t=>Array.isArray(t)&&t.length&&t[0].min===0&&t.every(r=>Number.isSafeInteger(r.min)&&Number.isFinite(r.pct));
+  let t;
+  try{t=workerFetch_('/sync/state','get').markup}catch(err){console.error('markup fetch failed: '+err)}
+  if(ok(t)){P.setProperty('markup_last',JSON.stringify(t));cache.put('wholesale_markup_v1',JSON.stringify(t),30);return t}
+  // Worker unreachable or answered with something unusable: keep the last tiers that worked instead of falling back to the default.
+  try{const last=JSON.parse(P.getProperty('markup_last')||'null');if(ok(last))return last}catch{}
+  return DEFAULT_MARKUP;
 }
 function markupKey_(t){return t.map(r=>r.min+':'+r.pct).join(',')}
 function markupPct_(raw,tiers){let pct=tiers[0].pct;for(const r of tiers)if(raw>=r.min)pct=r.pct;return pct}
@@ -526,7 +530,8 @@ function doPost(e){
     migrateAll_();
     if(x.action==='mirror'){mirror_();return json({ok:true})}
     if(x.action==='refreshCatalog'){
-      const cache=CacheService.getScriptCache(),snap=lock_(()=>refreshSnapshot_(cache,slot_(),true));
+      const cache=CacheService.getScriptCache();cache.remove('wholesale_markup_v1'); // the markup may have just been saved: read it fresh
+      const snap=lock_(()=>refreshSnapshot_(cache,slot_(),true));
       pushCatalog_(snap,false);mirror_();
       return json({ok:true,result:status_(snap)});
     }
