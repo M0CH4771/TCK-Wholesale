@@ -345,7 +345,7 @@ async function listPartners(env, token) { await auth(env, token, true); return (
 // Rough count of D1 rows written by catalog imports today (UTC day, same as the free plan's daily limit), kept in meta 'wr:<date>'.
 // D1's free plan allows 100,000 row writes a day; a full markup change rewrites about 4 rows per card (card + price log with its indexes).
 const utcDay = () => new Date().toISOString().slice(0, 10);
-const writeLimit = env => Number(env.D1_DAILY_WRITES) > 0 ? Number(env.D1_DAILY_WRITES) : 100000;
+const writeLimit = env => Number(env.D1_DAILY_WRITES) > 0 ? Number(env.D1_DAILY_WRITES) : 1000000;
 async function noteWrites(env, results) {
   try {
     const n = (results || []).reduce((s, r) => s + (Number(r?.meta?.rows_written) || 0), 0);
