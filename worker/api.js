@@ -32,7 +32,7 @@ function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s =>
 // ---------- small helpers ----------
 class UserError extends Error {}
 const fail = msg => { throw new UserError(msg) };
-const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
+const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'Invalid markup.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
 const enc = new TextEncoder();
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_');
 const sha = async s => b64url(await crypto.subtle.digest('SHA-256', enc.encode(s)));
@@ -342,6 +342,28 @@ async function deleteAcquisition(env, token, id) { await auth(env, token, true);
 
 // ---------- partners and partner settings ----------
 async function listPartners(env, token) { await auth(env, token, true); return (await all(env, 'SELECT * FROM partners ORDER BY id')).map(r => ({ id: r.id, name: r.name, rates: ratesOrNull(r.rates) || [{ min: 0, pct: 0 }], active: r.active === 1, feePct: feePct(r.fee_pct), defaultMax: r.default_max || '', filter: parseFilter(r.filter) })) }
+// Markup tiers for the wholesale base price: [{min, pct}] by the source (ラッシュ) buy price. Apps Script reads them from /sync/state
+// and applies them while importing the source sheet.
+const DEFAULT_MARKUP = [{ min: 0, pct: 10 }];
+function markupOk(v) {
+  if (!Array.isArray(v) || !v.length || v.length > 12) return null;
+  const out = []; let prev = -1;
+  for (const r of v) {
+    const min = Number(r?.min), pct = Number(r?.pct);
+    if (!Number.isSafeInteger(min) || min < 0 || min > 1e9 || !Number.isFinite(pct) || pct < 0 || pct > 1000 || Math.round(pct * 10) !== pct * 10 || min <= prev) return null;
+    prev = min; out.push({ min, pct });
+  }
+  return out[0].min === 0 ? out : null;
+}
+async function getMarkup(env, token) { await auth(env, token, true); return markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) || DEFAULT_MARKUP }
+async function saveMarkup(env, ctx, token, tiers) {
+  await auth(env, token, true);
+  const t = markupOk(tiers); if (!t) fail('Invalid markup.');
+  await setMeta(env, 'markup', JSON.stringify(t)).run();
+  // Apps Script re-imports the source sheet with the new markup (the response does not wait for it).
+  ctx.waitUntil(callGas(env, 'refreshCatalog', []).catch(e => console.error(JSON.stringify({ message: 'Markup refresh failed', error: String(e) }))));
+  return t;
+}
 // Choices for the partner filter (with card counts) and the number of cards a filter keeps.
 async function filterOptions(env, token) {
   await auth(env, token, true);
@@ -549,6 +571,7 @@ const ACTIONS = {
   raiseMax: [3, (env, ctx, req, a) => raiseMax(env, ctx, ...a)], notifications: [1, (env, ctx, req, a) => notifications(env, ctx, ...a)],
   adminOverview: [1, (env, ctx, req, a) => adminOverview(env, ctx, ...a)], feeReport: [2, (env, ctx, req, a) => feeReport(env, ...a)],
   acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)],
+  getMarkup: [1, (env, ctx, req, a) => getMarkup(env, ...a)], saveMarkup: [2, (env, ctx, req, a) => saveMarkup(env, ctx, ...a)],
   filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
 };
 function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN) { h['Access-Control-Allow-Origin'] = ORIGIN; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
@@ -578,7 +601,7 @@ async function handleSync(request, env, ctx, path, url) {
   await ensureSchema(env);
   const slot = url.searchParams.get('slot') || '', version = url.searchParams.get('version') || '', quiet = url.searchParams.get('quiet') === '1';
   try {
-    if (path === '/sync/state' && request.method === 'GET') return json(null, { ok: true, ...(await getMeta(env, ['version', 'slot', 'count', 'synced_at'])) });
+    if (path === '/sync/state' && request.method === 'GET') { const m = await getMeta(env, ['version', 'slot', 'count', 'synced_at', 'markup']); let mk = null; try { mk = markupOk(JSON.parse(m.markup || 'null')) } catch { } delete m.markup; return json(null, { ok: true, ...m, markup: mk || DEFAULT_MARKUP }) }
     if (path === '/sync/dump' && request.method === 'GET') return json(null, { ok: true, ...(await syncDump(env)) });
     if (request.method !== 'POST') return json(null, { ok: false, error: 'Method not allowed' }, 405);
     const body = await boundedText(request, 3000000);

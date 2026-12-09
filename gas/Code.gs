@@ -2,7 +2,7 @@ const P = PropertiesService.getScriptProperties();
 const SOURCE_ID = P.getProperty("SOURCE_ID");
 // The private spreadsheet is for store staff, so sheet names, headings and request status/quantity values are Japanese.
 // Code uses the English keys below; the partner UI and API stay English.
-const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況'};
+const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取'};
 const HEADERS = {
   Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
@@ -10,6 +10,7 @@ const HEADERS = {
   Favorites:['取引先ID','カードID','有効','更新日時'],
   CatalogSnapshot:['カードID','元価格（円）','カード情報（JSON）'],   // row 2 holds {slot,version,count}
   PriceLog:['時点','カードID','元価格（円）'],                        // one row per price change (0 = removed)
+  Wholesale:['カードID','カード名','型番','セット','レアリティ','レギュレーション','元の買取価格（円）','増やす率（%）','卸買取価格（円）'],
   LatestChanges:['カードID','変動前（円）','変動後（円）']             // row 2 holds {from,to}
 };
 const SETUP_SHEETS = ['Partners','Requests','Acquisitions'];
@@ -110,12 +111,24 @@ function cardId_(name,number,set,image){
   if(m)return 'cr'+m[1];
   return 'h'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,[set,number,name].join('\n'),Utilities.Charset.UTF_8)).slice(0,22);
 }
-// Source: the 「卸買取」 tab of the spreadsheet in Script property SOURCE_ID. Columns are found by their heading, so reordering is safe.
-// 「卸買取」 is a formula copy of 「買取価格」 whose 買取価格 column is the store buy price +10%, with the lower digits set to 0
-// (2–3 digits: ones, 4–5 digits: last two, 6 digits: last three, 7+ digits: last four). The original is in 「元の買取価格」.
-const SOURCE_SHEET = '卸買取';
+// Source: the 「買取価格」 tab of the spreadsheet in Script property SOURCE_ID. Columns are found by their heading, so reordering is safe.
+// The wholesale base price is the source 買取価格 plus a markup that depends on the source price (tiers edited in the admin screen,
+// kept in the Worker), with the lower digits set to 0 (2–3 digits: ones, 4–5 digits: last two, 6 digits: last three, 7+ digits: last four).
+// The result is also written to the 「卸買取」 sheet of the private spreadsheet.
+const SOURCE_SHEET = '買取価格';
+const DEFAULT_MARKUP = [{min:0,pct:10}];
+function markupTiers_(){
+  const cache=CacheService.getScriptCache(),hit=cache.get('wholesale_markup_v1');
+  if(hit){try{return JSON.parse(hit)}catch{}}
+  const x=workerFetch_('/sync/state','get');
+  const t=Array.isArray(x.markup)&&x.markup.length&&x.markup.every(r=>Number.isSafeInteger(r.min)&&Number.isFinite(r.pct))?x.markup:DEFAULT_MARKUP;
+  cache.put('wholesale_markup_v1',JSON.stringify(t),30);return t;
+}
+function markupKey_(t){return t.map(r=>r.min+':'+r.pct).join(',')}
+function markupPct_(raw,tiers){let pct=tiers[0].pct;for(const r of tiers)if(raw>=r.min)pct=r.pct;return pct}
+function boosted_(raw,pct){const x=Math.round(raw*(1+pct/100)*1e6)/1e6,n=String(Math.floor(x)).length,u=n<=1?1:n<=3?10:n<=5?100:n===6?1000:10000;return Math.floor(x/u)*u}
 const SOURCE_COLUMNS = {productId:'ocha_product_id',name:'カード',number:'型番',set:'パックコード',rarity:'レアリティ',reg:'レギュレーションブロック',price:'買取価格',image:'画像URL'};
-function readCatalog_(){
+function readCatalog_(tiers){
   const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName(SOURCE_SHEET);
   if(!s)throw Error('元シートに「'+SOURCE_SHEET+'」タブがありません');
   const last=s.getLastRow();if(last<2)return [];
@@ -125,16 +138,18 @@ function readCatalog_(){
   const cards=values.flatMap(r=>{
     const raw=r[col.price].trim(),name=r[col.name].trim(),image=r[col.image].trim(),pid=r[col.productId].trim();
     if(!/^[¥￥]?\s*[\d,]+(?:\.0+)?$/.test(raw))return [];   // blank rows (only the 「カード」 formula) are skipped here
-    const base=Number(raw.replace(/[¥￥,\s]/g,''));
-    if(!name||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(image))return [];
+    const rawPrice=Number(raw.replace(/[¥￥,\s]/g,''));
+    if(!name||!Number.isSafeInteger(rawPrice)||rawPrice<=0||!/^https:\/\//i.test(image))return [];
+    const pct=markupPct_(rawPrice,tiers),base=boosted_(rawPrice,pct);
+    if(base<=0)return [];
     const number=r[col.number].trim(),set=r[col.set].trim(),id=/^\d+$/.test(pid)?'cr'+pid:cardId_(name,number,set,image);
     if(seen.has(id)){duplicates++;return []}seen.add(id);
-    return [{id,name,number,set,rarity:r[col.rarity].trim(),reg:r[col.reg].trim(),image,base}];
+    return [{id,name,number,set,rarity:r[col.rarity].trim(),reg:r[col.reg].trim(),image,base,raw:rawPrice,pct}];
   });
   if(duplicates)console.warn('Skipped '+duplicates+' duplicate product rows');
   return cards;
 }
-function catalogVersion_(cards){return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.reg])),Utilities.Charset.UTF_8));}
+function catalogVersion_(cards,tiersKey){return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify([tiersKey,cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.reg])]),Utilities.Charset.UTF_8));}
 
 function catalogSnapshot_(){
   const cache=CacheService.getScriptCache(),target=slot_();
@@ -145,9 +160,10 @@ function cachedSnapshot_(cache,target){
   const raw=cache.get(MANIFEST_KEY);if(!raw)return null;
   try{
     const m=JSON.parse(raw);if(m.slot<target&&!cache.get(BACKOFF_KEY))return null; // stale snapshots are served only while waiting to retry
+    if(m.tiers!==markupKey_(markupTiers_()))return null; // the markup was changed in the admin screen
     const keys=Array.from({length:m.parts},(_,i)=>m.prefix+i),data=cache.getAll(keys);
     if(keys.some(k=>!data[k]))return null;
-    return {version:m.version,slot:m.slot,cards:keys.flatMap(k=>JSON.parse(data[k]))};
+    return {version:m.version,slot:m.slot,tiers:m.tiers,cards:keys.flatMap(k=>JSON.parse(data[k]))};
   }catch{return null;}
 }
 // Must be called inside lock_. force=true skips the shrink check and the retry wait (admin "取り込む" button).
@@ -155,15 +171,17 @@ function refreshSnapshot_(cache,target,force){
   migrateIds_();
   const s=ensureTable_('CatalogSnapshot');
   let snap=readSnapshotSheet_(s);
-  if((!snap||snap.legacy||snap.noReg||snap.slot<target)&&(force||!cache.get(BACKOFF_KEY))){
+  const tiers=markupTiers_(),tiersKey=markupKey_(tiers);
+  if((!snap||snap.legacy||snap.noReg||snap.slot<target||snap.tiers!==tiersKey)&&(force||!cache.get(BACKOFF_KEY))){
     try{
-      const cards=readCatalog_().sort(byId_);
+      const cards=readCatalog_(tiers).sort(byId_);
       if(!cards.length)throw Error('元シートの「'+SOURCE_SHEET+'」に取り込める行がありません');
       const prevCount=snap?snap.cards.length:0;
       if(!force&&prevCount&&cards.length<prevCount*MIN_CATALOG_RATIO)throw Error('件数が前回 '+prevCount+'件 → '+cards.length+'件 に減ったため取り込みを保留しました（元シートの更新途中の可能性）');
-      const next={version:catalogVersion_(cards),slot:target,cards};
+      const next={version:catalogVersion_(cards,tiersKey),slot:target,tiers:tiersKey,cards};
       try{recordHistory_(snap,next)}catch(err){console.error('Price history update failed: '+err)}
       writeSnapshotSheet_(s,next);
+      try{writeWholesaleSheet_(next)}catch(err){console.error('Wholesale sheet failed: '+err)}
       P.deleteProperty('wholesale_catalog_error');cache.remove(BACKOFF_KEY);
       snap=next;EXPORT_PENDING=true;
     }catch(err){
@@ -175,7 +193,7 @@ function refreshSnapshot_(cache,target,force){
     }
   }
   if(!snap)throw Error('Catalog unavailable');
-  putSnapshotCache_(cache,snap,snap.slot>=target&&!snap.legacy&&!snap.noReg?21600:REFRESH_BACKOFF_SEC);
+  putSnapshotCache_(cache,snap,snap.slot>=target&&!snap.legacy&&!snap.noReg&&snap.tiers===tiersKey?21600:REFRESH_BACKOFF_SEC);
   return snap;
 }
 function readSnapshotSheet_(s){
@@ -184,10 +202,10 @@ function readSnapshotSheet_(s){
     const head=s.getRange(1,1,1,3).getDisplayValues()[0],data=s.getRange(2,1,n-1,3).getValues();
     if([HEADERS.CatalogSnapshot,['Card ID','Base JPY','Card JSON']].some(h=>h.join('\t')===head.join('\t'))){
       const meta=JSON.parse(data[0][2]);
-      const cards=data.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(([id,base,json])=>{const [name,number,set,rarity,image,reg]=JSON.parse(json);return {id:String(id),name,number,set,rarity,image,base,reg:reg??''}});
-      // Snapshots saved before the regulation block was read are re-read once from the source (noReg).
-      const noReg=data.length>1&&JSON.parse(data[1][2]).length<6;
-      return typeof meta?.slot==='string'&&typeof meta.version==='string'&&cards.length?{slot:meta.slot,version:meta.version,cards,noReg}:null;
+      const cards=data.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(([id,base,json])=>{const [name,number,set,rarity,image,reg,raw,pct]=JSON.parse(json);return {id:String(id),name,number,set,rarity,image,base,reg:reg??'',raw:raw??base,pct:pct??0}});
+      // Snapshots saved before the regulation block / source price were stored are re-read once from the source (noReg).
+      const noReg=data.length>1&&JSON.parse(data[1][2]).length<8;
+      return typeof meta?.slot==='string'&&typeof meta.version==='string'&&cards.length?{slot:meta.slot,version:meta.version,tiers:meta.tiers||'',cards,noReg}:null;
     }
     // Layout before v14: [JSON card ID, rarity, base] with [slot, version] in row 2.
     const [slot]=data.shift();
@@ -196,11 +214,22 @@ function readSnapshotSheet_(s){
   }catch(err){console.error('Unreadable CatalogSnapshot: '+err);return null}
 }
 function writeSnapshotSheet_(s,snap){
-  const values=[HEADERS.CatalogSnapshot,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image,c.reg??''])])];
+  const values=[HEADERS.CatalogSnapshot,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length,tiers:snap.tiers||''})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image,c.reg??'',c.raw??c.base,c.pct??0])])];
   const old=s.getLastRow();while(values.length<old)values.push(['','','']);
   ensureGrid_(s,values.length,3);
   s.getRange(1,1,values.length,1).setNumberFormat('@');
   s.getRange(1,1,values.length,3).setValues(values);
+  SpreadsheetApp.flush();
+}
+// 「卸買取」: the source price, the markup that applied and the wholesale base price (read-only copy for the store).
+function writeWholesaleSheet_(snap){
+  const s=ensureTable_('Wholesale'),n=HEADERS.Wholesale.length;
+  const rows=snap.cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.reg??'',c.raw??c.base,c.pct??0,c.base]);
+  ensureGrid_(s,rows.length+1,n);
+  s.getRange(1,1,1,n).setValues([HEADERS.Wholesale]);
+  const old=s.getLastRow()-1;if(old>rows.length)s.getRange(rows.length+2,1,old-rows.length,n).clearContent();
+  s.getRange(2,1,rows.length,3).setNumberFormat('@');s.getRange(2,7,rows.length,1).setNumberFormat('"¥"#,##0');s.getRange(2,9,rows.length,1).setNumberFormat('"¥"#,##0');
+  s.getRange(2,1,rows.length,n).setValues(rows);
   SpreadsheetApp.flush();
 }
 function putSnapshotCache_(cache,snap,ttl){
@@ -208,7 +237,7 @@ function putSnapshotCache_(cache,snap,ttl){
   for(const card of snap.cards){const len=JSON.stringify(card).length+1;if(items.length&&size+len>20000){parts.push(JSON.stringify(items));items=[];size=2}items.push(card);size+=len}
   if(items.length)parts.push(JSON.stringify(items));
   const payload={};parts.forEach((part,i)=>payload[prefix+i]=part);
-  try{if(parts.length)cache.putAll(payload,ttl);cache.put(MANIFEST_KEY,JSON.stringify({prefix,parts:parts.length,version:snap.version,slot:snap.slot}),ttl)}catch{}
+  try{if(parts.length)cache.putAll(payload,ttl);cache.put(MANIFEST_KEY,JSON.stringify({prefix,parts:parts.length,version:snap.version,slot:snap.slot,tiers:snap.tiers||''}),ttl)}catch{}
 }
 
 function catalog_(){return catalogSnapshot_().cards;}
