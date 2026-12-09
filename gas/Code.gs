@@ -128,6 +128,23 @@ function markupTiers_(){
   try{const last=JSON.parse(P.getProperty('markup_last')||'null');if(ok(last))return last}catch{}
   return DEFAULT_MARKUP;
 }
+function markupValid_(t){return Array.isArray(t)&&t.length>0&&t.length<=12&&t[0].min===0&&t.every((r,i)=>Number.isSafeInteger(r.min)&&Number.isFinite(r.pct)&&r.pct>=0&&r.pct<=1000&&(i===0||r.min>t[i-1].min))}
+// What a markup setting would change, compared with the prices now in use (nothing is saved).
+function markupImpact_(tiers){
+  if(!markupValid_(tiers))throw new Error('Invalid markup.');
+  const snap=catalogSnapshot_();
+  let up=0,down=0,same=0,sumPct=0,maxUp=0,maxDown=0,total=0;
+  const perTier=tiers.map(()=>0);
+  for(const c of snap.cards){
+    if(!(c.raw>0)||!(c.base>0))continue;
+    total++;
+    const nb=boosted_(c.raw,markupPct_(c.raw,tiers)),d=nb-c.base;
+    let ti=0;for(let i=0;i<tiers.length;i++)if(c.raw>=tiers[i].min)ti=i;perTier[ti]++;
+    if(d>0){up++;if(d>maxUp)maxUp=d}else if(d<0){down++;if(d<maxDown)maxDown=d}else same++;
+    sumPct+=d/c.base*100;
+  }
+  return {total,up,down,same,avgPct:total?Math.round(sumPct/total*100)/100:0,maxUp,maxDown,perTier};
+}
 function markupKey_(t){return t.map(r=>r.min+':'+r.pct).join(',')}
 function markupPct_(raw,tiers){let pct=tiers[0].pct;for(const r of tiers)if(raw>=r.min)pct=r.pct;return pct}
 function boosted_(raw,pct){const x=Math.round(raw*(1+pct/100)*1e6)/1e6,n=String(Math.floor(x)).length,u=n<=1?1:n<=3?10:n<=5?100:n===6?1000:10000;return Math.floor(x/u)*u}
@@ -529,6 +546,7 @@ function doPost(e){
     if(!expected||expected.length<32||typeof x.key!=='string'||!eq_(x.key,expected))return json({ok:false,error:'Invalid request.'});
     migrateAll_();
     if(x.action==='mirror'){mirror_();return json({ok:true})}
+    if(x.action==='markupImpact')return json({ok:true,result:markupImpact_(x.args&&x.args[0])});
     if(x.action==='refreshCatalog'){
       const cache=CacheService.getScriptCache();cache.remove('wholesale_markup_v1'); // the markup may have just been saved: read it fresh
       const snap=lock_(()=>refreshSnapshot_(cache,slot_(),true));

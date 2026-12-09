@@ -7,7 +7,7 @@ const DEFAULT_FEE_PCT = 3;
 const SESSION_MS = 24 * 60 * 60 * 1000;
 const PART_SIZE = 4000; // cards per public catalog part (each part stays well below D1's 2 MB value limit)
 const UNLIMITED_JA = '無制限', STATUS_JA = { ACTIVE: '有効', PAUSED: '一時停止', CANCELLED: 'キャンセル' };
-const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings']);
+const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates']);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)`,
@@ -356,13 +356,37 @@ function markupOk(v) {
   return out[0].min === 0 ? out : null;
 }
 async function getMarkup(env, token) { await auth(env, token, true); return markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) || DEFAULT_MARKUP }
+async function markupImpact(env, token, tiers) {
+  await auth(env, token, true);
+  const t = markupOk(tiers); if (!t) fail('Invalid markup.');
+  const r = await callGas(env, 'markupImpact', [t]);
+  if (!r?.ok) fail('Catalog refresh failed.');
+  return r.result;
+}
 async function saveMarkup(env, ctx, token, tiers) {
   await auth(env, token, true);
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
+  let cur = null; try { cur = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
+  if (JSON.stringify(cur || DEFAULT_MARKUP) === JSON.stringify(t)) return { tiers: t, changed: false, savedAt: Date.now() };
   await setMeta(env, 'markup', JSON.stringify(t)).run();
   // Apps Script re-imports the source sheet with the new markup (the response does not wait for it).
   ctx.waitUntil(callGas(env, 'refreshCatalog', []).catch(e => console.error(JSON.stringify({ message: 'Markup refresh failed', error: String(e) }))));
-  return t;
+  return { tiers: t, changed: true, savedAt: Date.now() };
+}
+// Add or set the markup of every partner at once. mode 'add': value is percentage points (can be negative); 'set': one flat percentage.
+async function adjustRates(env, token, mode, value) {
+  await auth(env, token, true);
+  const v = Number(value);
+  if (!Number.isFinite(v) || Math.round(v * 10) !== v * 10 || (mode === 'add' ? Math.abs(v) > 100 : v < 0 || v > 1000) || (mode !== 'add' && mode !== 'set')) fail('Enter a valid percentage.');
+  const rows = await all(env, 'SELECT id, rates FROM partners ORDER BY id'), stmts = [], now = nowIso();
+  for (const r of rows) {
+    const cur = ratesOrNull(r.rates) || fail('Account disabled.');
+    const next = mode === 'set' ? [{ min: 0, pct: v }] : cur.map(x => ({ min: x.min, pct: Math.round((x.pct + v) * 10) / 10 }));
+    let ok; try { ok = rates_(next) } catch { fail('Enter a valid percentage.') }
+    stmts.push(env.DB.prepare('UPDATE partners SET rates=?, updated_at=? WHERE id=?').bind(formatRates(ok), now, r.id));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  return stmts.length;
 }
 // Choices for the partner filter (with card counts) and the number of cards a filter keeps.
 async function filterOptions(env, token) {
@@ -571,7 +595,7 @@ const ACTIONS = {
   raiseMax: [3, (env, ctx, req, a) => raiseMax(env, ctx, ...a)], notifications: [1, (env, ctx, req, a) => notifications(env, ctx, ...a)],
   adminOverview: [1, (env, ctx, req, a) => adminOverview(env, ctx, ...a)], feeReport: [2, (env, ctx, req, a) => feeReport(env, ...a)],
   acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)],
-  getMarkup: [1, (env, ctx, req, a) => getMarkup(env, ...a)], saveMarkup: [2, (env, ctx, req, a) => saveMarkup(env, ctx, ...a)],
+  getMarkup: [1, (env, ctx, req, a) => getMarkup(env, ...a)], markupImpact: [2, (env, ctx, req, a) => markupImpact(env, ...a)], adjustRates: [3, (env, ctx, req, a) => adjustRates(env, ...a)], saveMarkup: [2, (env, ctx, req, a) => saveMarkup(env, ctx, ...a)],
   filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
 };
 function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN) { h['Access-Control-Allow-Origin'] = ORIGIN; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
