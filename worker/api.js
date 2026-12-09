@@ -190,7 +190,8 @@ async function previewPrices(env, token, partnerId) {
 async function publicCatalog(env, request, origin) {
   const m = await getMeta(env, ['version']), h = { ...corsHeaders(origin), 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', ETag: '"' + (m.version || 'none') + '"' };
   if (!m.version) return new Response('{"version":null,"cards":[]}', { status: 200, headers: h });
-  if (request.headers.get('If-None-Match') === h.ETag) return new Response(null, { status: 304, headers: h });
+  // Cloudflare compresses the response and weakens the ETag (W/"…"), so compare without the W/ prefix.
+  if ((request.headers.get('If-None-Match') || '').split(',').some(t => t.trim().replace(/^W\//, '') === h.ETag)) return new Response(null, { status: 304, headers: h });
   const parts = await all(env, 'SELECT value FROM blobs WHERE key LIKE ? ORDER BY key', 'cat:' + m.version + ':%');
   const body = '{"version":' + JSON.stringify(m.version) + ',"cards":[' + parts.map(p => p.value.slice(1, -1)).filter(Boolean).join(',') + ']}';
   return new Response(body, { status: 200, headers: h });
