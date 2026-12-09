@@ -434,10 +434,11 @@ function workerFetch_(path,method,body){
   if(r.getResponseCode()!==200||!x||x.ok===false)throw Error('Worker '+path+' failed ('+r.getResponseCode()+'): '+String(x?.error||r.getContentText()).slice(0,200));
   return x;
 }
-// Sends the snapshot when the Worker has a different version. quiet=true (first import) skips the price change log.
+// Sends the snapshot when the Worker has a different version or an older slot (prices unchanged since the last slot).
+// quiet=true (first import) skips the price change log.
 function pushCatalog_(snap,quiet){
   const state=workerFetch_('/sync/state','get');
-  if(state.version===snap.version)return false;
+  if(state.version===snap.version&&String(state.slot||'')>=snap.slot)return false;
   const q='?slot='+encodeURIComponent(snap.slot)+'&version='+encodeURIComponent(snap.version)+(quiet?'&quiet=1':'');
   const rows=snap.cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.base]);
   for(let i=0;i<rows.length;i+=1500)workerFetch_('/sync/cards'+q,'post',JSON.stringify(rows.slice(i,i+1500)));
