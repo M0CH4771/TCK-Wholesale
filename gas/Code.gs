@@ -142,7 +142,7 @@ function catalogSnapshot_(){
 function cachedSnapshot_(cache,target){
   const raw=cache.get(MANIFEST_KEY);if(!raw)return null;
   try{
-    const m=JSON.parse(raw);if(m.slot!==target&&!cache.get(BACKOFF_KEY))return null; // stale snapshots are served only while waiting to retry
+    const m=JSON.parse(raw);if(m.slot<target&&!cache.get(BACKOFF_KEY))return null; // stale snapshots are served only while waiting to retry
     const keys=Array.from({length:m.parts},(_,i)=>m.prefix+i),data=cache.getAll(keys);
     if(keys.some(k=>!data[k]))return null;
     return {version:m.version,slot:m.slot,cards:keys.flatMap(k=>JSON.parse(data[k]))};
@@ -153,7 +153,7 @@ function refreshSnapshot_(cache,target,force){
   migrateIds_();
   const s=ensureTable_('CatalogSnapshot');
   let snap=readSnapshotSheet_(s);
-  if((!snap||snap.legacy||snap.slot!==target)&&(force||!cache.get(BACKOFF_KEY))){
+  if((!snap||snap.legacy||snap.slot<target)&&(force||!cache.get(BACKOFF_KEY))){
     try{
       const cards=readCatalog_().sort(byId_);
       if(!cards.length)throw Error('元シートの「'+SOURCE_SHEET+'」に取り込める行がありません');
@@ -173,7 +173,7 @@ function refreshSnapshot_(cache,target,force){
     }
   }
   if(!snap)throw Error('Catalog unavailable');
-  putSnapshotCache_(cache,snap,snap.slot===target&&!snap.legacy?21600:REFRESH_BACKOFF_SEC);
+  putSnapshotCache_(cache,snap,snap.slot>=target&&!snap.legacy?21600:REFRESH_BACKOFF_SEC);
   return snap;
 }
 function readSnapshotSheet_(s){
@@ -209,7 +209,7 @@ function putSnapshotCache_(cache,snap,ttl){
 
 function catalog_(){return catalogSnapshot_().cards;}
 
-function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}let exportError=null;try{exportError=JSON.parse(P.getProperty('wholesale_export_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot===current&&!snap.legacy,error,exportAt:P.getProperty('wholesale_export_at')||'',exportError};}
+function status_(snap){let error=null;try{error=JSON.parse(P.getProperty('wholesale_catalog_error')||'null')}catch{}let exportError=null;try{exportError=JSON.parse(P.getProperty('wholesale_export_error')||'null')}catch{}const current=slot_();return {slot:snap.slot,current,count:snap.cards.length,upToDate:snap.slot>=current&&!snap.legacy,error,exportAt:P.getProperty('wholesale_export_at')||'',exportError};}
 
 function buyCap_(maximum,rates){
   let best=0;
@@ -246,7 +246,9 @@ function ensureTable_(key){
  return s;
 }
 function ensureGrid_(s,rows,cols){if(rows>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),rows-s.getMaxRows());if(cols>s.getMaxColumns())s.insertColumnsAfter(s.getMaxColumns(),cols-s.getMaxColumns())}
-function slot_(now=new Date()){const day=Utilities.formatDate(now,'Asia/Tokyo','yyyy-MM-dd'),hour=Number(Utilities.formatDate(now,'Asia/Tokyo','HH'));return day+(hour<12?' 00:00':' 12:00')}
+// Price slots start at 03:00 and 15:00 JST (until 2026-12-09 they were 00:00 and 12:00, so older labels still exist).
+// Slot labels sort in time order, so a stored slot that is not older than the current one counts as up to date.
+function slot_(now=new Date()){const t=new Date(now.getTime()-3*3600000),day=Utilities.formatDate(t,'Asia/Tokyo','yyyy-MM-dd'),hour=Number(Utilities.formatDate(t,'Asia/Tokyo','HH'));return day+(hour<12?' 03:00':' 15:00')}
 
 // ---------- Price history (changes only) ----------
 // PriceLog keeps one row per card and slot only when the base price changed (0 = removed from the catalog),
@@ -421,7 +423,7 @@ function migrateAll_(){migrateSheetNames_();migrateRates_();migratePartnerDefaul
 
 // ---------- Cloudflare Worker sync ----------
 // The site and the API run on the Cloudflare Worker (data in D1). This project only:
-//   1. reads the source price sheet at 00:00 / 12:00 JST and pushes the cards to the Worker (pushCatalog_),
+//   1. reads the source price sheet at 03:00 / 15:00 JST and pushes the cards to the Worker (pushCatalog_),
 //   2. copies partners / requests / acquisitions from the Worker to this spreadsheet and writes the collection
 //      lists (mirror_), after every change on the site (the Worker calls doPost 'mirror') and every 10 minutes.
 // The sheets are a read-only copy: changes are made in the admin screen of the site.

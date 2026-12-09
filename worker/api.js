@@ -39,8 +39,9 @@ async function hmac(pepper, value) { const k = await crypto.subtle.importKey('ra
 const uuid = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
 function jst(d = new Date()) { const j = new Date(d.getTime() + 9 * 3600000); return { date: j.toISOString().slice(0, 10), hour: j.getUTCHours(), month: j.toISOString().slice(0, 7) } }
-function slotOf(d = new Date()) { const j = jst(d); return j.date + (j.hour < 12 ? ' 00:00' : ' 12:00') }
-function recentSlots(current, count) { const out = []; let [d, t] = current.split(' '); for (let i = 0; i < count; i++) { if (t === '12:00') t = '00:00'; else { t = '12:00'; const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() - 1); d = x.toISOString().slice(0, 10) } out.push(d + ' ' + t) } return out.reverse() }
+// Price slots start at 03:00 and 15:00 JST (00:00 / 12:00 before 2026-12-09); labels sort in time order.
+function slotOf(d = new Date()) { const j = jst(new Date(d.getTime() - 3 * 3600000)); return j.date + (j.hour < 12 ? ' 03:00' : ' 15:00') }
+function recentSlots(current, count) { const out = []; let t = Date.parse(current.replace(' ', 'T') + ':00+09:00'); for (let i = 0; i < count; i++) { t -= 12 * 3600000; const j = new Date(t + 9 * 3600000).toISOString(); out.push(j.slice(0, 10) + ' ' + j.slice(11, 16)) } return out.reverse() }
 function ipBucket(ip) {
   ip = String(ip || '').trim().toLowerCase();
   if (!/^[0-9a-f:.]{2,45}$/.test(ip)) return 'unknown';
@@ -196,7 +197,7 @@ async function publicCatalog(env, request, origin) {
   const body = '{"version":' + JSON.stringify(m.version) + ',"cards":[' + parts.map(p => p.value.slice(1, -1)).filter(Boolean).join(',') + ']}';
   return new Response(body, { status: 200, headers: h });
 }
-function statusOf(m) { const current = slotOf(); let error = null, exportError = null; try { error = JSON.parse(m.catalog_error || 'null') } catch { } try { exportError = JSON.parse(m.export_error || 'null') } catch { } return { slot: m.slot || '', current, count: Number(m.count || 0), upToDate: m.slot === current, error, syncedAt: m.synced_at || '', exportAt: m.export_at || '', exportError } }
+function statusOf(m) { const current = slotOf(); let error = null, exportError = null; try { error = JSON.parse(m.catalog_error || 'null') } catch { } try { exportError = JSON.parse(m.export_error || 'null') } catch { } return { slot: m.slot || '', current, count: Number(m.count || 0), upToDate: m.slot >= current, error, syncedAt: m.synced_at || '', exportAt: m.export_at || '', exportError } }
 async function catalogStatus(env, token) { await auth(env, token, true); return statusOf(await getMeta(env, ['slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error'])) }
 async function refreshCatalog(env, token) {
   await auth(env, token, true);
@@ -533,8 +534,8 @@ async function handleSync(request, env, ctx, path, url) {
     if (path === '/sync/dump' && request.method === 'GET') return json(null, { ok: true, ...(await syncDump(env)) });
     if (request.method !== 'POST') return json(null, { ok: false, error: 'Method not allowed' }, 405);
     const body = await boundedText(request, 3000000);
-    if (path === '/sync/cards') { if (!/^\d{4}-\d{2}-\d{2} (00|12):00$/.test(slot)) throw Error('slot'); return json(null, await syncCards(env, slot, body, quiet)) }
-    if (path === '/sync/commit') { if (!/^\d{4}-\d{2}-\d{2} (00|12):00$/.test(slot) || !version) throw Error('slot/version'); return json(null, await syncCommit(env, ctx, slot, version, body, quiet)) }
+    if (path === '/sync/cards') { if (!/^\d{4}-\d{2}-\d{2} (00|03|12|15):00$/.test(slot)) throw Error('slot'); return json(null, await syncCards(env, slot, body, quiet)) }
+    if (path === '/sync/commit') { if (!/^\d{4}-\d{2}-\d{2} (00|03|12|15):00$/.test(slot) || !version) throw Error('slot/version'); return json(null, await syncCommit(env, ctx, slot, version, body, quiet)) }
     if (path === '/sync/meta') { const x = JSON.parse(body), s = []; for (const k of ['catalog_error', 'export_at', 'export_error']) if (k in x) s.push(setMeta(env, k, x[k] == null ? null : typeof x[k] === 'string' ? x[k] : JSON.stringify(x[k]))); if (s.length) await env.DB.batch(s); return json(null, { ok: true }) }
     if (path === '/sync/import') return json(null, await syncImport(env, url.searchParams.get('kind'), body));
     return json(null, { ok: false, error: 'Not found' }, 404);
