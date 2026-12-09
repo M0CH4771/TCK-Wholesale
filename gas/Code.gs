@@ -15,7 +15,7 @@ const HEADERS = {
 const SETUP_SHEETS = ['Partners','Requests','Acquisitions'];
 const OLD_HISTORY_SHEET = '（削除可）旧価格履歴';
 const STATUS_JA = {ACTIVE:'有効',PAUSED:'一時停止',CANCELLED:'キャンセル'}, UNLIMITED_JA = '無制限';
-const MANIFEST_KEY = 'wholesale_catalog_v4', BACKOFF_KEY = 'wholesale_catalog_backoff_v4';
+const MANIFEST_KEY = 'wholesale_catalog_v5', BACKOFF_KEY = 'wholesale_catalog_backoff_v4';
 const MIN_CATALOG_RATIO = 0.9;   // refuse a refresh that loses more than 10% of the cards
 const REFRESH_BACKOFF_SEC = 300; // wait 5 minutes before retrying a failed/refused refresh
              // set by doPost from the Worker (trusted only after the API key check)
@@ -110,9 +110,11 @@ function cardId_(name,number,set,image){
   if(m)return 'cr'+m[1];
   return 'h'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,[set,number,name].join('\n'),Utilities.Charset.UTF_8)).slice(0,22);
 }
-// Source: the 「買取価格」 tab of the spreadsheet in Script property SOURCE_ID. Columns are found by their heading, so reordering is safe.
-const SOURCE_SHEET = '買取価格';
-const SOURCE_COLUMNS = {productId:'ocha_product_id',name:'カード',number:'型番',set:'パックコード',rarity:'レアリティ',price:'買取価格',image:'画像URL'};
+// Source: the 「卸買取」 tab of the spreadsheet in Script property SOURCE_ID. Columns are found by their heading, so reordering is safe.
+// 「卸買取」 is a formula copy of 「買取価格」 whose 買取価格 column is the store buy price +10%, with the lower digits set to 0
+// (2–3 digits: ones, 4–5 digits: last two, 6 digits: last three, 7+ digits: last four). The original is in 「元の買取価格」.
+const SOURCE_SHEET = '卸買取';
+const SOURCE_COLUMNS = {productId:'ocha_product_id',name:'カード',number:'型番',set:'パックコード',rarity:'レアリティ',reg:'レギュレーションブロック',price:'買取価格',image:'画像URL'};
 function readCatalog_(){
   const s=SpreadsheetApp.openById(SOURCE_ID).getSheetByName(SOURCE_SHEET);
   if(!s)throw Error('元シートに「'+SOURCE_SHEET+'」タブがありません');
@@ -127,12 +129,12 @@ function readCatalog_(){
     if(!name||!Number.isSafeInteger(base)||base<=0||!/^https:\/\//i.test(image))return [];
     const number=r[col.number].trim(),set=r[col.set].trim(),id=/^\d+$/.test(pid)?'cr'+pid:cardId_(name,number,set,image);
     if(seen.has(id)){duplicates++;return []}seen.add(id);
-    return [{id,name,number,set,rarity:r[col.rarity].trim(),image,base}];
+    return [{id,name,number,set,rarity:r[col.rarity].trim(),reg:r[col.reg].trim(),image,base}];
   });
   if(duplicates)console.warn('Skipped '+duplicates+' duplicate product rows');
   return cards;
 }
-function catalogVersion_(cards){return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image])),Utilities.Charset.UTF_8));}
+function catalogVersion_(cards){return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.reg])),Utilities.Charset.UTF_8));}
 
 function catalogSnapshot_(){
   const cache=CacheService.getScriptCache(),target=slot_();
@@ -153,7 +155,7 @@ function refreshSnapshot_(cache,target,force){
   migrateIds_();
   const s=ensureTable_('CatalogSnapshot');
   let snap=readSnapshotSheet_(s);
-  if((!snap||snap.legacy||snap.slot<target)&&(force||!cache.get(BACKOFF_KEY))){
+  if((!snap||snap.legacy||snap.noReg||snap.slot<target)&&(force||!cache.get(BACKOFF_KEY))){
     try{
       const cards=readCatalog_().sort(byId_);
       if(!cards.length)throw Error('元シートの「'+SOURCE_SHEET+'」に取り込める行がありません');
@@ -173,7 +175,7 @@ function refreshSnapshot_(cache,target,force){
     }
   }
   if(!snap)throw Error('Catalog unavailable');
-  putSnapshotCache_(cache,snap,snap.slot>=target&&!snap.legacy?21600:REFRESH_BACKOFF_SEC);
+  putSnapshotCache_(cache,snap,snap.slot>=target&&!snap.legacy&&!snap.noReg?21600:REFRESH_BACKOFF_SEC);
   return snap;
 }
 function readSnapshotSheet_(s){
@@ -182,8 +184,10 @@ function readSnapshotSheet_(s){
     const head=s.getRange(1,1,1,3).getDisplayValues()[0],data=s.getRange(2,1,n-1,3).getValues();
     if([HEADERS.CatalogSnapshot,['Card ID','Base JPY','Card JSON']].some(h=>h.join('\t')===head.join('\t'))){
       const meta=JSON.parse(data[0][2]);
-      const cards=data.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(([id,base,json])=>{const [name,number,set,rarity,image]=JSON.parse(json);return {id:String(id),name,number,set,rarity,image,base}});
-      return typeof meta?.slot==='string'&&typeof meta.version==='string'&&cards.length?{slot:meta.slot,version:meta.version,cards}:null;
+      const cards=data.slice(1).filter(r=>r[0]&&Number.isFinite(r[1])&&r[1]>0).map(([id,base,json])=>{const [name,number,set,rarity,image,reg]=JSON.parse(json);return {id:String(id),name,number,set,rarity,image,base,reg:reg??''}});
+      // Snapshots saved before the regulation block was read are re-read once from the source (noReg).
+      const noReg=data.length>1&&JSON.parse(data[1][2]).length<6;
+      return typeof meta?.slot==='string'&&typeof meta.version==='string'&&cards.length?{slot:meta.slot,version:meta.version,cards,noReg}:null;
     }
     // Layout before v14: [JSON card ID, rarity, base] with [slot, version] in row 2.
     const [slot]=data.shift();
@@ -192,7 +196,7 @@ function readSnapshotSheet_(s){
   }catch(err){console.error('Unreadable CatalogSnapshot: '+err);return null}
 }
 function writeSnapshotSheet_(s,snap){
-  const values=[HEADERS.CatalogSnapshot,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image])])];
+  const values=[HEADERS.CatalogSnapshot,[snap.slot,'',JSON.stringify({slot:snap.slot,version:snap.version,count:snap.cards.length})],...snap.cards.map(c=>[c.id,c.base,JSON.stringify([c.name,c.number,c.set,c.rarity,c.image,c.reg??''])])];
   const old=s.getLastRow();while(values.length<old)values.push(['','','']);
   ensureGrid_(s,values.length,3);
   s.getRange(1,1,values.length,1).setNumberFormat('@');
@@ -440,7 +444,7 @@ function pushCatalog_(snap,quiet){
   const state=workerFetch_('/sync/state','get');
   if(state.version===snap.version&&String(state.slot||'')>=snap.slot)return false;
   const q='?slot='+encodeURIComponent(snap.slot)+'&version='+encodeURIComponent(snap.version)+(quiet?'&quiet=1':'');
-  const rows=snap.cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.base]);
+  const rows=snap.cards.map(c=>[c.id,c.name,c.number,c.set,c.rarity,c.image,c.base,c.reg??'']);
   for(let i=0;i<rows.length;i+=1500)workerFetch_('/sync/cards'+q,'post',JSON.stringify(rows.slice(i,i+1500)));
   workerFetch_('/sync/commit'+q,'post',JSON.stringify(rows.map(r=>r[0])));
   return true;

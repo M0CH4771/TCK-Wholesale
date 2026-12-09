@@ -25,7 +25,9 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS fails(key TEXT PRIMARY KEY, n INTEGER, expires_at INTEGER)`
 ];
 let schemaReady = null;
-function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).catch(e => { schemaReady = null; throw e }) }
+// Columns added after the first release. ALTER fails when the column exists, which is fine.
+const COLUMNS = ['ALTER TABLE cards ADD COLUMN reg TEXT', 'ALTER TABLE partners ADD COLUMN filter TEXT'];
+function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).then(() => Promise.all(COLUMNS.map(c => env.DB.prepare(c).run().catch(() => null)))).catch(e => { schemaReady = null; throw e }) }
 
 // ---------- small helpers ----------
 class UserError extends Error {}
@@ -102,6 +104,28 @@ function defaultInput(v) {
 }
 function defaultText(d) { return d.mode === 'none' ? '上限なし' : d.mode === 'fixed' ? '金額 +' + d.pct + '%' : '追従 +' + d.pct + '%（最大 +' + d.capPct + '%）' }
 function specFromDefault(d, current) { if (d.mode === 'none') return { mode: 'none' }; if (d.mode === 'fixed') return { mode: 'fixed', max: niceCeil(current * (1 + d.pct / 100)) }; return { mode: 'follow', pct: d.pct, cap: niceCeil(current * (1 + d.capPct / 100)) } }
+// Per-partner catalog filter: base price range (source column 買取価格), rarities (レアリティ) and regulation blocks
+// (レギュレーションブロック). An empty part means "all"; null means no filter.
+function filterInput(v) {
+  if (v == null || v === '') return null;
+  if (typeof v !== 'object' || Array.isArray(v)) fail('Invalid request.');
+  const num = x => { if (x === '' || x == null) return null; const n = Number(x); if (!Number.isSafeInteger(n) || n < 0 || n > 1e9) fail('Enter a valid positive integer.'); return n };
+  const list = x => { if (x == null) return []; if (!Array.isArray(x) || x.length > 300) fail('Invalid request.'); return [...new Set(x.map(y => String(y).slice(0, 100)))].sort() };
+  const f = { min: num(v.min), max: num(v.max), rarities: list(v.rarities), regs: list(v.regs) };
+  if (f.min != null && f.max != null && f.min > f.max) fail('Invalid request.');
+  return f.min == null && f.max == null && !f.rarities.length && !f.regs.length ? null : f;
+}
+function parseFilter(t) { try { return t ? filterInput(JSON.parse(t)) : null } catch { return null } }
+function allowed(f, base, rarity, reg) { return !f || ((f.min == null || base >= f.min) && (f.max == null || base <= f.max) && (!f.rarities.length || f.rarities.includes(rarity || '')) && (!f.regs.length || f.regs.includes(reg || ''))) }
+function filterSql(f) {
+  if (!f) return { sql: '1', args: [] };
+  const w = [], a = [];
+  if (f.min != null) { w.push('base>=?'); a.push(f.min) }
+  if (f.max != null) { w.push('base<=?'); a.push(f.max) }
+  if (f.rarities.length) { w.push("COALESCE(rarity,'') IN (SELECT value FROM json_each(?))"); a.push(JSON.stringify(f.rarities)) }
+  if (f.regs.length) { w.push("COALESCE(reg,'') IN (SELECT value FROM json_each(?))"); a.push(JSON.stringify(f.regs)) }
+  return { sql: w.join(' AND ') || '1', args: a };
+}
 function buyCap(maximum, rates) { let best = 0; for (let i = 0; i < rates.length; i++) { let lo = Math.max(1, rates[i].min), hi = Math.min(maximum, i + 1 < rates.length ? rates[i + 1].min - 1 : maximum); while (lo <= hi) { const mid = Math.floor((lo + hi) / 2); if (price(mid, rates) <= maximum) { best = Math.max(best, mid); lo = mid + 1 } else hi = mid - 1 } } return best }
 
 // ---------- data access ----------
@@ -150,25 +174,39 @@ async function auth(env, token, admin = false) {
   if (!p) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Account disabled.') }
   if (!eq(s.credential, p.hash)) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Sign in again.') }
   const rates = ratesOrNull(p.rates); if (!rates) fail('Account disabled.');
-  return { id: p.id, name: p.name, rates, ratesText: p.rates, defaultMax: p.default_max, admin: false };
+  return { id: p.id, name: p.name, rates, ratesText: p.rates, defaultMax: p.default_max, filter: parseFilter(p.filter), filterText: p.filter || '', admin: false };
 }
 async function partnerOnly(env, token) { const u = await auth(env, token); if (u.admin) fail('Partner access required.'); return u }
 async function logout(env, token) { if (typeof token === 'string' && /^[-a-f0-9]{72}$/.test(token)) await run(env, 'DELETE FROM sessions WHERE key=?', await sha(token)) }
 
 // ---------- catalog and prices ----------
 async function catalogState(env) { const m = await getMeta(env, ['version', 'slot', 'from_slot', 'count']); if (!m.version) fail('Catalog unavailable.'); return m }
-const priceMemo = new Map(); // per isolate: version|rates -> "p1,p2,..."
-async function pricesCsv(env, version, ratesText, rates) {
-  const key = version + '|' + ratesText;
+const priceMemo = new Map(); // per isolate: version|rates|filter -> "p1,p2,..."
+const ATTRS_SQL = "SELECT COALESCE(group_concat(COALESCE(rarity,'') || char(31) || COALESCE(reg,''), char(30) ORDER BY id),'') v FROM cards WHERE removed=0";
+async function pricesCsv(env, version, ratesText, rates, filter = null) {
+  const filterText = filter ? JSON.stringify(filter) : '';
+  const key = version + '|' + ratesText + '|' + filterText;
   if (priceMemo.has(key)) return priceMemo.get(key);
-  // Computed once per price update and markup, then kept in D1 so later sign-ins only read it.
-  const blobKey = 'prices:' + version + ':' + (await sha(ratesText)).slice(0, 16);
-  const [saved, row] = await env.DB.batch([env.DB.prepare('SELECT value FROM blobs WHERE key=?').bind(blobKey), env.DB.prepare('SELECT value FROM blobs WHERE key=? AND NOT EXISTS (SELECT 1 FROM blobs WHERE key=?)').bind('bases:' + version, blobKey)]);
+  // Computed once per price update, markup and filter, then kept in D1 so later sign-ins only read it.
+  // Cards outside the partner's filter get 0, which the site leaves out of the catalog.
+  const blobKey = 'prices:' + version + ':' + (await sha(ratesText + (filterText ? '\n' + filterText : ''))).slice(0, 16);
+  const [saved, row, attrRow] = await env.DB.batch([env.DB.prepare('SELECT value FROM blobs WHERE key=?').bind(blobKey), env.DB.prepare('SELECT value FROM blobs WHERE key=? AND NOT EXISTS (SELECT 1 FROM blobs WHERE key=?)').bind('bases:' + version, blobKey), env.DB.prepare('SELECT value FROM blobs WHERE key=?1 AND ?3 AND NOT EXISTS (SELECT 1 FROM blobs WHERE key=?2)').bind('attrs:' + version, blobKey, filter ? 1 : 0)]);
   let csv = saved.results[0]?.value;
   if (csv == null) {
     const bases = row.results[0]?.value; if (bases == null) fail('Catalog unavailable.');
     const list = bases ? bases.split(',') : [], out = new Array(list.length);
-    for (let i = 0; i < list.length; i++) out[i] = price(+list[i], rates);
+    let attrs = null;
+    if (filter) {
+      let a = attrRow.results[0]?.value;
+      if (a == null) { a = (await first(env, ATTRS_SQL))?.v ?? ''; await run(env, 'INSERT OR REPLACE INTO blobs(key,value) VALUES(?,?)', 'attrs:' + version, a) }
+      attrs = a ? a.split('\x1e') : [];
+      if (attrs.length !== list.length) fail('Catalog unavailable.');
+    }
+    for (let i = 0; i < list.length; i++) {
+      const b = +list[i];
+      if (attrs) { const [r, g] = attrs[i].split('\x1f'); if (!allowed(filter, b, r, g)) { out[i] = 0; continue } }
+      out[i] = price(b, rates);
+    }
     csv = out.join(',');
     await run(env, 'INSERT OR REPLACE INTO blobs(key,value) VALUES(?,?)', blobKey, csv);
   }
@@ -177,16 +215,16 @@ async function pricesCsv(env, version, ratesText, rates) {
 }
 // Responses carrying a long price list are assembled as text to keep CPU time low.
 const RAW = Symbol('raw');
-async function pricesResult(env, ratesText, rates, extra = {}) {
-  const m = await catalogState(env), csv = await pricesCsv(env, m.version, ratesText, rates);
+async function pricesResult(env, ratesText, rates, filter, extra = {}) {
+  const m = await catalogState(env), csv = await pricesCsv(env, m.version, ratesText, rates, filter);
   return { [RAW]: JSON.stringify({ ...extra, version: m.version, slot: m.slot }).slice(0, -1) + ',"prices":[' + csv + ']}' };
 }
-async function getPrices(env, token) { const u = await partnerOnly(env, token); return pricesResult(env, u.ratesText, u.rates) }
+async function getPrices(env, token) { const u = await partnerOnly(env, token); return pricesResult(env, u.ratesText, u.rates, u.filter) }
 async function previewPrices(env, token, partnerId) {
   await auth(env, token, true);
-  const p = await first(env, 'SELECT rates FROM partners WHERE id=?', String(partnerId)); if (!p) fail('Request not found.');
+  const p = await first(env, 'SELECT rates, filter FROM partners WHERE id=?', String(partnerId)); if (!p) fail('Request not found.');
   const rates = ratesOrNull(p.rates); if (!rates) fail('Rates must begin at 0 with increasing minimum prices and 0–1000% markup.');
-  return pricesResult(env, p.rates, rates);
+  return pricesResult(env, p.rates, rates, parseFilter(p.filter));
 }
 async function publicCatalog(env, request, origin) {
   const m = await getMeta(env, ['version']), h = { ...corsHeaders(origin), 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', ETag: '"' + (m.version || 'none') + '"' };
@@ -257,7 +295,7 @@ async function submitRequests(env, token, items) {
   const u = await auth(env, token);
   if (u.admin || !Array.isArray(items) || !items.length || items.length > 100) fail('Invalid request.');
   const ids = [...new Set(items.map(x => String(x?.id || '')))];
-  const cards = new Map((await all(env, `SELECT id,name,number,set_code FROM cards WHERE removed=0 AND id IN (${ids.map(() => '?').join(',')})`, ...ids)).map(c => [c.id, c]));
+  const cards = new Map((await all(env, `SELECT id,name,number,set_code,base,rarity,reg FROM cards WHERE removed=0 AND id IN (${ids.map(() => '?').join(',')})`, ...ids)).filter(c => allowed(u.filter, c.base, c.rarity, c.reg)).map(c => [c.id, c]));
   const now = nowIso();
   const stmts = items.map(x => {
     const c = cards.get(String(x?.id || '')); if (!c) fail('Card unavailable. Refresh the catalog.');
@@ -303,22 +341,29 @@ async function recordAcquisition(env, token, id, qty, unit, at) {
 async function deleteAcquisition(env, token, id) { await auth(env, token, true); const r = await run(env, 'DELETE FROM acquisitions WHERE id=?', String(id)); if (!r.meta.changes) fail('Record not found.'); return true }
 
 // ---------- partners and partner settings ----------
-async function listPartners(env, token) { await auth(env, token, true); return (await all(env, 'SELECT * FROM partners ORDER BY id')).map(r => ({ id: r.id, name: r.name, rates: ratesOrNull(r.rates) || [{ min: 0, pct: 0 }], active: r.active === 1, feePct: feePct(r.fee_pct), defaultMax: r.default_max || '' })) }
+async function listPartners(env, token) { await auth(env, token, true); return (await all(env, 'SELECT * FROM partners ORDER BY id')).map(r => ({ id: r.id, name: r.name, rates: ratesOrNull(r.rates) || [{ min: 0, pct: 0 }], active: r.active === 1, feePct: feePct(r.fee_pct), defaultMax: r.default_max || '', filter: parseFilter(r.filter) })) }
+// Choices for the partner filter (with card counts) and the number of cards a filter keeps.
+async function filterOptions(env, token) {
+  await auth(env, token, true);
+  const [r, g, b] = await env.DB.batch([env.DB.prepare("SELECT COALESCE(rarity,'') v, COUNT(*) n FROM cards WHERE removed=0 GROUP BY 1 ORDER BY n DESC"), env.DB.prepare("SELECT COALESCE(reg,'') v, COUNT(*) n FROM cards WHERE removed=0 GROUP BY 1 ORDER BY n DESC"), env.DB.prepare('SELECT COUNT(*) n FROM cards WHERE removed=0')]);
+  return { rarities: r.results.map(x => [x.v, x.n]), regs: g.results.map(x => [x.v, x.n]), total: b.results[0]?.n || 0 };
+}
+async function filterCount(env, token, input) { await auth(env, token, true); const q = filterSql(filterInput(input)); return (await first(env, `SELECT COUNT(*) n FROM cards WHERE removed=0 AND ${q.sql}`, ...q.args))?.n || 0 }
 async function savePartner(env, token, input) {
   await auth(env, token, true);
   const m = await getMeta(env, ['admin_id', 'pepper']);
   const id = String(input?.id || '').trim().toLowerCase();
   if (!/^[a-z0-9_-]{1,40}$/.test(id) || id === 'admin' || id === m.admin_id) fail('Invalid partner ID.');
   const name = String(input.name || '').trim(); if (!name || name.length > 100) fail('Enter partner name.');
-  const rates = rates_(input.rates);
+  const rates = rates_(input.rates), filter = filterInput(input.filter);
   let fee = null;
   if (input.feePct !== undefined && input.feePct !== null && input.feePct !== '') { fee = Number(input.feePct); if (!Number.isFinite(fee) || fee < 0 || fee > 100 || Math.round(fee * 100) !== fee * 100) fail('Enter a valid percentage.') }
   const existing = await first(env, 'SELECT * FROM partners WHERE id=?', id), pass = String(input.password || '');
   if ((!existing || pass) && pass.length < 8) fail('Password must have at least 8 characters.');
   if (pass.length > 256) fail('Password too long.');
   const hash = pass ? await hmac(m.pepper, id + '\n' + pass) : existing.hash;
-  await run(env, 'INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, rates=excluded.rates, active=excluded.active, fee_pct=COALESCE(?,partners.fee_pct), updated_at=excluded.updated_at',
-    id, name, hash, formatRates(rates), input.active ? 1 : 0, existing?.default_max ?? null, fee ?? DEFAULT_FEE_PCT, nowIso(), fee);
+  await run(env, 'INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, rates=excluded.rates, active=excluded.active, fee_pct=COALESCE(?,partners.fee_pct), updated_at=excluded.updated_at, filter=excluded.filter',
+    id, name, hash, formatRates(rates), input.active ? 1 : 0, existing?.default_max ?? null, fee ?? DEFAULT_FEE_PCT, nowIso(), filter ? JSON.stringify(filter) : null, fee);
   return true;
 }
 async function getSettings(env, token) { const u = await partnerOnly(env, token); let d; try { d = parseDefault(u.defaultMax) } catch { d = { mode: 'fixed', pct: 0 } } return { defaultMax: d } }
@@ -333,21 +378,21 @@ async function setFavorite(env, token, id, active) {
 }
 
 // ---------- price changes, history, notifications ----------
-async function latestChanges(env, m, cardFilterSql = '', ...args) {
+async function latestChanges(env, m) {
   if (!m.from_slot) return [];
-  const row = await first(env, `SELECT json_group_array(json_array(card_id, prev, base)) j FROM price_log WHERE slot=? AND prev>0 AND base>0 AND base<>prev${cardFilterSql}`, m.slot, ...args);
+  const row = await first(env, `SELECT json_group_array(json_array(l.card_id, l.prev, l.base, c.rarity, c.reg)) j FROM price_log l LEFT JOIN cards c ON c.id=l.card_id WHERE l.slot=? AND l.prev>0 AND l.base>0 AND l.base<>l.prev`, m.slot);
   return JSON.parse(row?.j || '[]');
 }
 async function priceChanges(env, token) {
   const u = await partnerOnly(env, token), m = await catalogState(env), out = [];
-  for (const [id, prev, base] of await latestChanges(env, m)) { const b = price(prev, u.rates), n = price(base, u.rates); if (b !== n) out.push([id, b, n]) }
+  for (const [id, prev, base, rarity, reg] of await latestChanges(env, m)) { if (!allowed(u.filter, base, rarity, reg)) continue; const b = price(prev, u.rates), n = price(base, u.rates); if (b !== n) out.push([id, b, n]) }
   return { date: m.from_slot || null, changes: out };
 }
 async function cardHistory(env, token, id) {
   const u = await partnerOnly(env, token); if (typeof id !== 'string' || id.length > 2000) fail('Invalid request.');
   const m = await catalogState(env);
-  const [card, log] = await env.DB.batch([env.DB.prepare('SELECT name, base FROM cards WHERE id=? AND removed=0').bind(id), env.DB.prepare('SELECT slot, base FROM price_log WHERE card_id=? ORDER BY slot').bind(id)]);
-  const c = card.results[0]; if (!c) fail('Card unavailable. Refresh the catalog.');
+  const [card, log] = await env.DB.batch([env.DB.prepare('SELECT name, base, rarity, reg FROM cards WHERE id=? AND removed=0').bind(id), env.DB.prepare('SELECT slot, base FROM price_log WHERE card_id=? ORDER BY slot').bind(id)]);
+  const c = card.results[0]; if (!c || !allowed(u.filter, c.base, c.rarity, c.reg)) fail('Card unavailable. Refresh the catalog.');
   const entries = log.results, points = []; let j = 0, last = null;
   for (const slot of recentSlots(m.slot, 800)) { while (j < entries.length && entries[j].slot <= slot) { last = entries[j].base; j++ } if (last > 0) points.push({ date: slot, price: price(last, u.rates) }) }
   points.push({ date: m.slot, price: price(c.base, u.rates) });
@@ -369,7 +414,7 @@ async function notifications(env, ctx, token) { const u = await partnerOnly(env,
 // Everything a partner needs after signing in, in one round trip.
 async function bootstrap(env, ctx, token) {
   const u = await partnerOnly(env, token), m = await catalogState(env);
-  const [fav, updates, csv] = await Promise.all([all(env, 'SELECT card_id FROM favorites WHERE partner_id=? AND active=1', u.id), notificationsFor(env, ctx, u, m), pricesCsv(env, m.version, u.ratesText, u.rates)]);
+  const [fav, updates, csv] = await Promise.all([all(env, 'SELECT card_id FROM favorites WHERE partner_id=? AND active=1', u.id), notificationsFor(env, ctx, u, m), pricesCsv(env, m.version, u.ratesText, u.rates, u.filter)]);
   let d; try { d = parseDefault(u.defaultMax) } catch { d = { mode: 'fixed', pct: 0 } }
   return { [RAW]: JSON.stringify({ accountId: u.id, favorites: fav.map(r => r.card_id), defaultMax: d, updates, version: m.version, slot: m.slot }).slice(0, -1) + ',"prices":[' + csv + ']}' };
 }
@@ -438,10 +483,11 @@ async function syncCards(env, slot, body, quiet) {
     FROM json_each(?1) j LEFT JOIN cards c ON c.id=json_extract(j.value,'$[0]')
     WHERE c.id IS NULL OR c.removed<>0 OR c.base IS NOT json_extract(j.value,'$[6]')
     ON CONFLICT(card_id, slot) DO UPDATE SET base=excluded.base`).bind(body, slot));
-  stmts.push(env.DB.prepare(`INSERT INTO cards(id,name,number,set_code,rarity,image,base,removed)
-    SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]'), 0 FROM json_each(?1) WHERE true
-    ON CONFLICT(id) DO UPDATE SET name=excluded.name, number=excluded.number, set_code=excluded.set_code, rarity=excluded.rarity, image=excluded.image, base=excluded.base, removed=0
-    WHERE cards.removed<>0 OR cards.base IS NOT excluded.base OR cards.name IS NOT excluded.name OR cards.number IS NOT excluded.number OR cards.set_code IS NOT excluded.set_code OR cards.rarity IS NOT excluded.rarity OR cards.image IS NOT excluded.image`).bind(body));
+  // body rows: [id, name, number, set, rarity, image, base, regulation block]
+  stmts.push(env.DB.prepare(`INSERT INTO cards(id,name,number,set_code,rarity,image,base,removed,reg)
+    SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), json_extract(value,'$[5]'), json_extract(value,'$[6]'), 0, json_extract(value,'$[7]') FROM json_each(?1) WHERE true
+    ON CONFLICT(id) DO UPDATE SET name=excluded.name, number=excluded.number, set_code=excluded.set_code, rarity=excluded.rarity, image=excluded.image, base=excluded.base, removed=0, reg=excluded.reg
+    WHERE cards.removed<>0 OR cards.base IS NOT excluded.base OR cards.name IS NOT excluded.name OR cards.number IS NOT excluded.number OR cards.set_code IS NOT excluded.set_code OR cards.rarity IS NOT excluded.rarity OR cards.image IS NOT excluded.image OR cards.reg IS NOT excluded.reg`).bind(body));
   await env.DB.batch(stmts);
   return { ok: true };
 }
@@ -452,12 +498,13 @@ async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
   stmts.push(env.DB.prepare('UPDATE cards SET removed=1 WHERE removed=0 AND id NOT IN (SELECT value FROM json_each(?1))').bind(idsJson));
   await env.DB.batch(stmts);
   const count = (await first(env, 'SELECT COUNT(*) n FROM cards WHERE removed=0')).n;
-  const build = [env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, COALESCE(group_concat(base, ',' ORDER BY id),'') FROM cards WHERE removed=0`).bind('bases:' + version)];
+  const build = [env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, COALESCE(group_concat(base, ',' ORDER BY id),'') FROM cards WHERE removed=0`).bind('bases:' + version),
+    env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, v FROM (${ATTRS_SQL})`).bind('attrs:' + version)];
   for (let i = 0; i * PART_SIZE < count; i++) build.push(env.DB.prepare(`INSERT OR REPLACE INTO blobs(key,value) SELECT ?1, json_group_array(json_array(id,name,number,set_code,rarity,image) ORDER BY id) FROM (SELECT * FROM cards WHERE removed=0 ORDER BY id LIMIT ?2 OFFSET ?3)`).bind('cat:' + version + ':' + String(i).padStart(3, '0'), PART_SIZE, i * PART_SIZE));
   const from = m.slot && m.slot !== slot ? m.slot : (m.from_slot || '');
   build.push(setMeta(env, 'version', version), setMeta(env, 'slot', slot), setMeta(env, 'from_slot', from), setMeta(env, 'count', count), setMeta(env, 'synced_at', nowIso()), setMeta(env, 'catalog_error', null));
   // Keep this and the previous version (a visitor may be mid-load); drop older catalog parts, bases and price lists.
-  build.push(env.DB.prepare(`DELETE FROM blobs WHERE (key LIKE 'bases:%' OR key LIKE 'cat:%' OR key LIKE 'prices:%') AND substr(key, instr(key, ':') + 1, length(?1)) NOT IN (?1) AND substr(key, instr(key, ':') + 1, length(?2)) NOT IN (?2)`).bind(version, m.version || '-'));
+  build.push(env.DB.prepare(`DELETE FROM blobs WHERE (key LIKE 'bases:%' OR key LIKE 'attrs:%' OR key LIKE 'cat:%' OR key LIKE 'prices:%') AND substr(key, instr(key, ':') + 1, length(?1)) NOT IN (?1) AND substr(key, instr(key, ':') + 1, length(?2)) NOT IN (?2)`).bind(version, m.version || '-'));
   await env.DB.batch(build);
   priceMemo.clear();
   await requestData(env, { admin: true }, null); // refresh over-budget start times against the new prices
@@ -501,7 +548,8 @@ const ACTIONS = {
   getSettings: [1, (env, ctx, req, a) => getSettings(env, ...a)], saveSettings: [2, (env, ctx, req, a) => saveSettings(env, ...a)],
   raiseMax: [3, (env, ctx, req, a) => raiseMax(env, ctx, ...a)], notifications: [1, (env, ctx, req, a) => notifications(env, ctx, ...a)],
   adminOverview: [1, (env, ctx, req, a) => adminOverview(env, ctx, ...a)], feeReport: [2, (env, ctx, req, a) => feeReport(env, ...a)],
-  acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)]
+  acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)],
+  filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
 };
 function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN) { h['Access-Control-Allow-Origin'] = ORIGIN; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
 const json = (origin, obj, status = 200) => new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status, headers: { ...corsHeaders(origin), 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' } });
