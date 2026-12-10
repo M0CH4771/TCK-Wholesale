@@ -138,3 +138,5 @@ main:has(.reqtable){max-width:1440px}.reqtable th{white-space:nowrap}.reqtable t
 .filter-pick{border:1px solid var(--line);border-radius:10px;background:#fff;padding:8px 12px;margin:10px 0}.filter-pick summary{cursor:pointer;font-weight:700;padding:4px 0}.filter-pick .row{margin:6px 0}
 .chips{display:flex;flex-wrap:wrap;gap:6px;max-height:260px;overflow:auto;padding:4px 0}.chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;background:#faf9f7;cursor:pointer;font-weight:400}.chip:has(input:checked){border-color:var(--orange);background:#fff1ea}.chip small{color:var(--muted)}
 .filter-count{font-weight:700;margin:10px 0 0}
+
+button.link{background:none;border:0;color:inherit;text-decoration:underline;padding:0;cursor:pointer;font:inherit;width:auto}

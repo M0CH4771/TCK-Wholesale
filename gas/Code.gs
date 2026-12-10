@@ -2,10 +2,11 @@ const P = PropertiesService.getScriptProperties();
 const SOURCE_ID = P.getProperty("SOURCE_ID");
 // The private spreadsheet is for store staff, so sheet names, headings and request status/quantity values are Japanese.
 // Code uses the English keys below; the partner UI and API stay English.
-const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取',Settings:'設定'};
+const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取',Settings:'設定',Staff:'スタッフ'};
 const HEADERS = {
   Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）','表示の絞り込み（JSON）'],
   Settings:['項目','値'],
+  Staff:['スタッフID','名前','パスワード（ハッシュ）','有効'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
   Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時','仲介手数料率（%）'],
   Favorites:['取引先ID','カードID','有効','更新日時'],
@@ -512,6 +513,8 @@ function mirror_(){
     writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6],p[7]||'']),[4,6,8]);
     // Kept on the Worker only: the markup tiers. Written here so migrateToWorker can restore them.
     writeTable_('Settings',[['増やす%（JSON）',JSON.stringify(d.markup||DEFAULT_MARKUP)]],[1,2]);
+    // Store staff accounts (kept here so migrateToWorker can restore them).
+    writeTable_('Staff',(d.staff||[]).map(t=>[t[0],safe_(t[1]),t[2],t[3]===true]),[2]);
     writeTable_('Requests',d.requests.map(r=>[r[0],r[1],r[2],textCell_(r[3]),textCell_(r[4]),textCell_(r[5]),r[6],r[7],r[8],date(r[9]),date(r[10]),date(r[11])]),[3,4,5,6]);
     writeTable_('Acquisitions',d.acquisitions.map(a=>[a[0],a[1],a[2],a[3],date(a[4]),a[5]]),[]);
     const ps=sheet_('Partners');if(d.partners.length)ps.getRange(2,5,d.partners.length,1).insertCheckboxes();
@@ -581,6 +584,7 @@ function migrateToWorker(){
     partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6]),String(p[7]||'')]),
     requests:rows_('Requests').filter(r=>r[0]).map(r=>[r[0],r[1],String(r[2]),plain(r[3]),plain(r[4]),plain(r[5]),r[6],r[7],r[8],iso(r[9])||new Date().toISOString(),iso(r[10])||iso(r[9])||new Date().toISOString(),iso(r[11])]),
     acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5])]),
+    staff:sheet_('Staff')?rows_('Staff').filter(t=>t[0]).map(t=>[t[0],plain(t[1]),t[2],t[3]===true]):undefined,
     favorites:favs}));
   mirror_();
   console.log('Moved to the Worker: '+snap.cards.length+' cards, '+log.length+' price log rows');

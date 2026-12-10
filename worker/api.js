@@ -7,7 +7,7 @@ const DEFAULT_FEE_PCT = 3;
 const SESSION_MS = 24 * 60 * 60 * 1000;
 const PART_SIZE = 4000; // cards per public catalog part (each part stays well below D1's 2 MB value limit)
 const UNLIMITED_JA = '無制限', STATUS_JA = { ACTIVE: '有効', PAUSED: '一時停止', CANCELLED: 'キャンセル' };
-const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates']);
+const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff']);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)`,
@@ -21,6 +21,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS acquisitions(id TEXT PRIMARY KEY, request_id TEXT, qty INTEGER, unit INTEGER, at TEXT, fee_pct REAL)`,
   `CREATE INDEX IF NOT EXISTS acquisitions_request ON acquisitions(request_id)`,
   `CREATE TABLE IF NOT EXISTS favorites(partner_id TEXT, card_id TEXT, active INTEGER, updated_at TEXT, PRIMARY KEY(partner_id, card_id))`,
+  `CREATE TABLE IF NOT EXISTS staff(id TEXT PRIMARY KEY, name TEXT, hash TEXT, active INTEGER NOT NULL DEFAULT 1, updated_at TEXT)`,
+  `CREATE TABLE IF NOT EXISTS signups(id TEXT PRIMARY KEY, kind TEXT, name TEXT, hash TEXT, contact TEXT, note TEXT, created_at TEXT)`,
   `CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, account TEXT, credential TEXT, expires_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS fails(key TEXT PRIMARY KEY, n INTEGER, expires_at INTEGER)`
 ];
@@ -32,7 +34,7 @@ function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s =>
 // ---------- small helpers ----------
 class UserError extends Error {}
 const fail = msg => { throw new UserError(msg) };
-const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'Daily write limit.', 'Invalid markup.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
+const PUBLIC_ERRORS = new Set(['Invalid credentials.', 'Try again later.', 'Invalid ID.', 'Enter your name.', 'Enter contact details.', 'That ID is already in use.', 'Too many applications.', 'Owner access required.', 'Application not found.', 'Sign in again.', 'Account disabled.', 'Enter a valid positive integer.', 'At least one rate is required.', 'Rates must begin at 0 with increasing minimum prices and 0–1000% markup.', 'Partner access required.', 'Invalid request.', 'Card unavailable. Refresh the catalog.', 'Request not found.', 'Request is closed.', 'Quantity cannot be below collected quantity.', 'Invalid status.', 'Request is not active.', 'Quantity exceeds request.', 'Price exceeds maximum.', 'Invalid partner ID.', 'Enter partner name.', 'Password must have at least 8 characters.', 'Password too long.', 'Enter a valid percentage.', 'Enter a valid maximum price.', 'Enter a valid default.', 'Daily write limit.', 'Invalid markup.', 'The cap must be at least the follow percentage.', 'Record not found.', 'Catalog unavailable.', 'Catalog refresh failed.']);
 const enc = new TextEncoder();
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_');
 const sha = async s => b64url(await crypto.subtle.digest('SHA-256', enc.encode(s)));
@@ -146,7 +148,8 @@ async function login(env, req, id, password) {
   const m = await getMeta(env, ['pepper', 'admin_id', 'admin_hash']);
   const adminId = /^[a-z0-9_-]{1,40}$/.test(m.admin_id || '') ? m.admin_id : 'admin', admin = id === adminId;
   const partner = admin ? null : await first(env, 'SELECT * FROM partners WHERE id=? AND active=1', id);
-  const expected = admin ? m.admin_hash : partner?.hash;
+  const staff = admin || partner ? null : await first(env, 'SELECT * FROM staff WHERE id=? AND active=1', id);
+  const expected = admin ? m.admin_hash : partner?.hash ?? staff?.hash;
   if (!m.pepper || !expected || !eq(expected, await hmac(m.pepper, (admin ? 'admin' : id) + '\n' + password))) {
     const exp = now + 900000, up = 'INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN fails.expires_at>? THEN fails.n+1 ELSE 1 END, expires_at=excluded.expires_at';
     await env.DB.batch([env.DB.prepare(up).bind(kId, exp, now), env.DB.prepare(up).bind(kIp, exp, now)]);
@@ -157,7 +160,7 @@ async function login(env, req, id, password) {
     env.DB.prepare('DELETE FROM fails WHERE key=? OR expires_at<?').bind(kId, now),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),
     env.DB.prepare('INSERT INTO sessions(key,account,credential,expires_at) VALUES(?,?,?,?)').bind(await sha(token), id, expected, expiresAt)]);
-  return { token, role: admin ? 'admin' : 'partner', name: admin ? 'Administrator' : partner.name, accountId: id, expiresAt };
+  return { token, role: admin || staff ? 'admin' : 'partner', owner: admin, name: admin ? 'Administrator' : (partner || staff).name, accountId: id, expiresAt };
 }
 async function auth(env, token, admin = false) {
   if (typeof token !== 'string' || !/^[-a-f0-9]{72}$/.test(token)) fail('Sign in again.');
@@ -167,15 +170,20 @@ async function auth(env, token, admin = false) {
   const m = await getMeta(env, ['admin_id', 'admin_hash']), adminId = /^[a-z0-9_-]{1,40}$/.test(m.admin_id || '') ? m.admin_id : 'admin';
   if (s.account === adminId) {
     if (!eq(s.credential, m.admin_hash)) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Sign in again.') }
-    return { id: adminId, admin: true };
+    return { id: adminId, admin: true, owner: true };
+  }
+  const p = await first(env, 'SELECT * FROM partners WHERE id=? AND active=1', s.account);
+  if (!p) {
+    const st = await first(env, 'SELECT * FROM staff WHERE id=? AND active=1', s.account);
+    if (st && eq(s.credential, st.hash)) return { id: st.id, name: st.name, admin: true, owner: false };
+    await run(env, 'DELETE FROM sessions WHERE key=?', key); fail(st ? 'Sign in again.' : 'Account disabled.');
   }
   if (admin) fail('Sign in again.');
-  const p = await first(env, 'SELECT * FROM partners WHERE id=? AND active=1', s.account);
-  if (!p) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Account disabled.') }
   if (!eq(s.credential, p.hash)) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Sign in again.') }
   const rates = ratesOrNull(p.rates); if (!rates) fail('Account disabled.');
   return { id: p.id, name: p.name, rates, ratesText: p.rates, defaultMax: p.default_max, filter: parseFilter(p.filter), filterText: p.filter || '', admin: false };
 }
+async function owner(env, token) { const u = await auth(env, token, true); if (!u.owner) fail('Owner access required.'); return u }
 async function partnerOnly(env, token) { const u = await auth(env, token); if (u.admin) fail('Partner access required.'); return u }
 async function logout(env, token) { if (typeof token === 'string' && /^[-a-f0-9]{72}$/.test(token)) await run(env, 'DELETE FROM sessions WHERE key=?', await sha(token)) }
 
@@ -367,16 +375,16 @@ function markupOk(v) {
   }
   return out[0].min === 0 ? out : null;
 }
-async function getMarkup(env, token) { await auth(env, token, true); return markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) || DEFAULT_MARKUP }
+async function getMarkup(env, token) { await owner(env, token); return markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) || DEFAULT_MARKUP }
 async function markupImpact(env, token, tiers) {
-  await auth(env, token, true);
+  await owner(env, token);
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
   const r = await callGas(env, 'markupImpact', [t]);
   if (!r?.ok) fail('Catalog refresh failed.');
   return { ...r.result, estWrites: writesFor(r.result), usedWrites: await writesToday(env), writeLimit: writeLimit(env) };
 }
 async function saveMarkup(env, ctx, token, tiers) {
-  await auth(env, token, true);
+  await owner(env, token);
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
   let cur = null; try { cur = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
   if (JSON.stringify(cur || DEFAULT_MARKUP) === JSON.stringify(t)) return { tiers: t, changed: false, savedAt: Date.now() };
@@ -390,7 +398,7 @@ async function saveMarkup(env, ctx, token, tiers) {
 }
 // Add or set the markup of every partner at once. mode 'add': value is percentage points (can be negative); 'set': one flat percentage.
 async function adjustRates(env, token, mode, value) {
-  await auth(env, token, true);
+  await owner(env, token);
   const v = Number(value);
   if (!Number.isFinite(v) || Math.round(v * 10) !== v * 10 || (mode === 'add' ? Math.abs(v) > 100 : v < 0 || v > 1000) || (mode !== 'add' && mode !== 'set')) fail('Enter a valid percentage.');
   const rows = await all(env, 'SELECT id, rates FROM partners ORDER BY id'), stmts = [], now = nowIso();
@@ -425,6 +433,57 @@ async function savePartner(env, token, input) {
   const hash = pass ? await hmac(m.pepper, id + '\n' + pass) : existing.hash;
   await run(env, 'INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, rates=excluded.rates, active=excluded.active, fee_pct=COALESCE(?,partners.fee_pct), updated_at=excluded.updated_at, filter=excluded.filter',
     id, name, hash, formatRates(rates), input.active ? 1 : 0, existing?.default_max ?? null, fee ?? DEFAULT_FEE_PCT, nowIso(), filter ? JSON.stringify(filter) : null, fee);
+  return true;
+}
+// ---------- sign-up applications ----------
+// Anyone can apply (partner or store staff); only the owner (admin account) can approve. Passwords are stored hashed.
+const SIGNUP_MAX_PENDING = 100, SIGNUP_TRIES_PER_HOUR = 10;
+async function idTaken(env, id, adminId) {
+  if (id === 'admin' || id === adminId) return true;
+  const [a, b, c] = await env.DB.batch(['partners', 'staff', 'signups'].map(t => env.DB.prepare(`SELECT 1 x FROM ${t} WHERE id=?`).bind(id)));
+  return Boolean(a.results.length || b.results.length || c.results.length);
+}
+async function applySignup(env, req, input) {
+  const kind = input?.kind === 'staff' ? 'staff' : input?.kind === 'partner' ? 'partner' : fail('Invalid request.');
+  const id = String(input.id || '').trim().toLowerCase(), name = String(input.name || '').trim(), contact = String(input.contact || '').trim(), note = String(input.note || '').trim(), pass = String(input.password || '');
+  if (!/^[a-z0-9_-]{1,40}$/.test(id)) fail('Invalid ID.');
+  if (!name || name.length > 100) fail('Enter your name.');
+  if (!contact || contact.length > 200) fail('Enter contact details.');
+  if (note.length > 500) fail('Invalid request.');
+  if (pass.length < 8) fail('Password must have at least 8 characters.');
+  if (pass.length > 256) fail('Password too long.');
+  const now = Date.now(), k = 'signup:' + ipBucket(req.ip);
+  const f = await first(env, 'SELECT n FROM fails WHERE key=? AND expires_at>?', k, now);
+  if ((f?.n || 0) >= SIGNUP_TRIES_PER_HOUR) fail('Try again later.');
+  await run(env, 'INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN fails.expires_at>? THEN fails.n+1 ELSE 1 END, expires_at=CASE WHEN fails.expires_at>? THEN fails.expires_at ELSE excluded.expires_at END', k, now + 3600000, now, now);
+  if ((await first(env, 'SELECT COUNT(*) n FROM signups')).n >= SIGNUP_MAX_PENDING) fail('Too many applications.');
+  const m = await getMeta(env, ['admin_id', 'pepper']);
+  if (await idTaken(env, id, m.admin_id)) fail('That ID is already in use.');
+  await run(env, 'INSERT INTO signups(id,kind,name,hash,contact,note,created_at) VALUES(?,?,?,?,?,?,?)', id, kind, name, await hmac(m.pepper, id + '\n' + pass), contact, note, nowIso());
+  return true;
+}
+async function signupCount(env, token) { const u = await auth(env, token, true); return { owner: u.owner, count: u.owner ? (await first(env, 'SELECT COUNT(*) n FROM signups')).n : 0 } }
+async function listSignups(env, token) { await owner(env, token); return (await all(env, 'SELECT id, kind, name, contact, note, created_at FROM signups ORDER BY created_at')).map(r => ({ id: r.id, kind: r.kind, name: r.name, contact: r.contact, note: r.note || '', at: r.created_at })) }
+async function decideSignup(env, token, id, decision) {
+  await owner(env, token);
+  const r = await first(env, 'SELECT * FROM signups WHERE id=?', String(id));
+  if (!r) fail('Application not found.');
+  if (decision === 'reject') { await run(env, 'DELETE FROM signups WHERE id=?', r.id); return true }
+  if (decision !== 'approve') fail('Invalid request.');
+  // New partners start at the default markup; the owner can change rates, filters and fee in 取引先管理 afterwards.
+  const add = r.kind === 'staff'
+    ? env.DB.prepare('INSERT INTO staff(id,name,hash,active,updated_at) VALUES(?,?,?,1,?)').bind(r.id, r.name, r.hash, nowIso())
+    : env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,1,NULL,?,?,NULL)').bind(r.id, r.name, r.hash, formatRates([{ min: 0, pct: 10 }]), DEFAULT_FEE_PCT, nowIso());
+  await env.DB.batch([add, env.DB.prepare('DELETE FROM signups WHERE id=?').bind(r.id)]);
+  return true;
+}
+async function listStaff(env, token) { await owner(env, token); return (await all(env, 'SELECT id, name, active FROM staff ORDER BY id')).map(r => ({ id: r.id, name: r.name, active: r.active === 1 })) }
+async function setStaff(env, token, id, active) {
+  await owner(env, token);
+  if (typeof active !== 'boolean') fail('Invalid request.');
+  const r = await run(env, 'UPDATE staff SET active=?, updated_at=? WHERE id=?', active ? 1 : 0, nowIso(), String(id));
+  if (!r.meta.changes) fail('Application not found.');
+  if (!active) await run(env, 'DELETE FROM sessions WHERE account=?', String(id));
   return true;
 }
 async function getSettings(env, token) { const u = await partnerOnly(env, token); let d; try { d = parseDefault(u.defaultMax) } catch { d = { mode: 'fixed', pct: 0 } } return { defaultMax: d } }
@@ -572,10 +631,11 @@ async function syncCommit(env, ctx, slot, version, idsJson, quiet) {
   return { ok: true, count, from };
 }
 async function syncDump(env) {
-  const [p, r, a] = await env.DB.batch([env.DB.prepare('SELECT * FROM partners ORDER BY id'), env.DB.prepare('SELECT * FROM requests ORDER BY created_at'), env.DB.prepare('SELECT * FROM acquisitions ORDER BY at')]);
+  const [p, r, a, st] = await env.DB.batch([env.DB.prepare('SELECT * FROM partners ORDER BY id'), env.DB.prepare('SELECT * FROM requests ORDER BY created_at'), env.DB.prepare('SELECT * FROM acquisitions ORDER BY at'), env.DB.prepare('SELECT * FROM staff ORDER BY id')]);
   let mk = null; try { mk = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
   return {
     markup: mk || DEFAULT_MARKUP,
+    staff: st.results.map(x => [x.id, x.name, x.hash, x.active === 1]),
     partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT, x.filter || '']),
     requests: r.results.map(x => { const spec = maxSpec(x.max_spec); return [x.id, x.partner_id, x.card_id, x.name, x.number, x.set_code, x.quantity == null ? UNLIMITED_JA : x.quantity, spec ? maxText(spec) : '', STATUS_JA[x.status] || x.status, x.created_at, x.updated_at, x.over_since || ''] }),
     acquisitions: a.results.map(x => [x.id, x.request_id, x.qty, x.unit, x.at, x.fee_pct ?? ''])
@@ -589,6 +649,7 @@ async function syncImport(env, kind, body) {
   if (kind === 'accounts') {
     s.push(env.DB.prepare('DELETE FROM partners'), env.DB.prepare('DELETE FROM requests'), env.DB.prepare('DELETE FROM acquisitions'), env.DB.prepare('DELETE FROM favorites'));
     for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso(), (f => f ? JSON.stringify(f) : null)(parseFilter(p[7]))));
+    if (Array.isArray(x.staff)) { s.push(env.DB.prepare('DELETE FROM staff')); for (const t of x.staff) s.push(env.DB.prepare('INSERT INTO staff(id,name,hash,active,updated_at) VALUES(?,?,?,?,?)').bind(t[0], t[1], t[2], t[3] ? 1 : 0, nowIso())) }
     for (const r of x.requests) { const spec = maxSpec(r[7]); s.push(env.DB.prepare('INSERT INTO requests(id,partner_id,card_id,name,number,set_code,quantity,max_spec,status,created_at,updated_at,over_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(r[0], r[1], r[2], r[3], r[4], r[5], r[6] === 'UNLIMITED' ? null : Number(r[6]), spec ? JSON.stringify(spec) : String(r[7] ?? ''), r[8], r[9], r[10], r[11] || null)) }
     for (const a of x.acquisitions) s.push(env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(a[0], a[1], Number(a[2]), Number(a[3]), a[4], a[5] === '' || a[5] == null ? null : Number(a[5])));
     for (const f of x.favorites) s.push(env.DB.prepare('INSERT OR REPLACE INTO favorites(partner_id,card_id,active,updated_at) VALUES(?,?,?,?)').bind(f[0], f[1], f[2] ? 1 : 0, f[3] || nowIso()));
@@ -613,6 +674,7 @@ const ACTIONS = {
   adminOverview: [1, (env, ctx, req, a) => adminOverview(env, ctx, ...a)], feeReport: [2, (env, ctx, req, a) => feeReport(env, ...a)],
   acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)],
   getMarkup: [1, (env, ctx, req, a) => getMarkup(env, ...a)], markupImpact: [2, (env, ctx, req, a) => markupImpact(env, ...a)], adjustRates: [3, (env, ctx, req, a) => adjustRates(env, ...a)], saveMarkup: [2, (env, ctx, req, a) => saveMarkup(env, ctx, ...a)],
+  applySignup: [1, (env, ctx, req, a) => applySignup(env, req, ...a)], signupCount: [1, (env, ctx, req, a) => signupCount(env, ...a)], listSignups: [1, (env, ctx, req, a) => listSignups(env, ...a)], decideSignup: [3, (env, ctx, req, a) => decideSignup(env, ...a)], listStaff: [1, (env, ctx, req, a) => listStaff(env, ...a)], setStaff: [3, (env, ctx, req, a) => setStaff(env, ...a)],
   filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
 };
 function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN) { h['Access-Control-Allow-Origin'] = ORIGIN; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
