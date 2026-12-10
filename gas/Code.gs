@@ -204,7 +204,7 @@ function refreshSnapshot_(cache,target,force){
       const next={version:catalogVersion_(cards,tiersKey),slot:target,tiers:tiersKey,cards};
       try{recordHistory_(snap,next)}catch(err){console.error('Price history update failed: '+err)}
       writeSnapshotSheet_(s,next);
-      try{writeWholesaleSheet_(next)}catch(err){console.error('Wholesale sheet failed: '+err)}
+      P.setProperty('wholesale_sheet_pending','1'); // the store's read-only sheet is rewritten by periodicSync, so saving the markup returns sooner
       P.deleteProperty('wholesale_catalog_error');cache.remove(BACKOFF_KEY);
       snap=next;EXPORT_PENDING=true;
     }catch(err){
@@ -532,8 +532,12 @@ function writeTable_(key,rows,textCols){
   // The sheets are written by this script only; old hand-entry validation rules must not reject a mirrored value.
   if(rows.length){const body=s.getRange(2,1,rows.length,n);body.clearDataValidations();for(const c of textCols)s.getRange(2,c,rows.length,1).setNumberFormat('@');body.setValues(rows)}
 }
+function writeWholesalePending_(){
+  if(!P.getProperty('wholesale_sheet_pending'))return;
+  try{writeWholesaleSheet_(catalogSnapshot_());P.deleteProperty('wholesale_sheet_pending')}catch(err){console.error('Wholesale sheet failed: '+err)}
+}
 function periodicSync(){
-  try{migrateAll_();ensurePushed_();mirror_()}
+  try{migrateAll_();ensurePushed_();writeWholesalePending_();mirror_()}
   catch(err){console.error('periodicSync: '+(err?.stack||err))}
 }
 // Run once from the editor: keeps only the 10-minute timer (the sheets are no longer edited by hand).
@@ -557,7 +561,7 @@ function doPost(e){
     if(x.action==='refreshCatalog'){
       const cache=CacheService.getScriptCache();cache.remove('wholesale_markup_v1'); // the markup may have just been saved: read it fresh
       const snap=lock_(()=>refreshSnapshot_(cache,slot_(),true));
-      pushCatalog_(snap,false);mirror_();
+      pushCatalog_(snap,false); // the sheet copies (Wholesale, mirror) are refreshed by the next periodicSync
       return json({ok:true,result:status_(snap)});
     }
     return json({ok:false,error:'Invalid request.'});
