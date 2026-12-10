@@ -140,3 +140,8 @@ main:has(.reqtable){max-width:1440px}.reqtable th{white-space:nowrap}.reqtable t
 .filter-count{font-weight:700;margin:10px 0 0}
 
 button.link{background:none;border:0;color:inherit;text-decoration:underline;padding:0;cursor:pointer;font:inherit;width:auto}
+
+/* List tables (all list screens) */
+.lt{font-size:13px}.lt th,.lt td{padding:8px 6px;vertical-align:middle}.lt th{white-space:nowrap}.lt small{display:block;color:var(--muted);font-size:11px;margin-top:2px}.lt .num{text-align:right;white-space:nowrap}.lt .nowrap{white-space:nowrap}.lt .cardcell{min-width:170px;max-width:260px}.lt .actions button{margin:1px 2px}.lt tr.over>td{background:#fff6f1}.lt tr.closed>td{opacity:.72}.lt .detail>td{background:#faf8f6}.lt .detail table{margin:0}.lt img.thumb{width:36px;height:50px;object-fit:contain;background:#f1efed;border-radius:4px;flex:none}.lt .cart-heading{display:flex;align-items:center;gap:10px}.lt .q{width:90px}.lt .max-editor input,.lt .max-editor select{width:auto;min-width:0}.lt .max-editor input{width:90px}.lt td.max-wrap{min-width:260px}.lt .over-note{max-width:260px}.lt .check{margin-top:4px}
+.tablewrap:has(>.lt),.tablewrap:has(>table.lt){background:#fff;border:1px solid var(--line);border-radius:12px;margin:8px 0}
+main:has(.lt){max-width:1440px}

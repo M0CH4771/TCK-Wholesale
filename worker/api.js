@@ -576,10 +576,19 @@ async function feeReport(env, token, month) {
 }
 async function acquisitionList(env, token, filter) {
   await auth(env, token, true);
-  const f = filter || {}, from = /^\d{4}-\d{2}-\d{2}$/.test(f.from || '') ? f.from : '', to = /^\d{4}-\d{2}-\d{2}$/.test(f.to || '') ? f.to : '', pid = String(f.partner || ''), st = f.status === 'unsettled' || f.status === 'undelivered' ? f.status : '';
-  const rows = (await acquisitionRows(env)).filter(a => (!pid || a.partner_id === pid) && (st !== 'unsettled' || !a.settled_at) && (st !== 'undelivered' || !a.delivered_at) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
+  const f = filter || {}, from = /^\d{4}-\d{2}-\d{2}$/.test(f.from || '') ? f.from : '', to = /^\d{4}-\d{2}-\d{2}$/.test(f.to || '') ? f.to : '', pid = String(f.partner || ''), st = ['unsettled', 'undelivered', 'past'].includes(f.status) ? f.status : '';
+  const rows = (await acquisitionRows(env)).filter(a => (!pid || a.partner_id === pid) && (st !== 'unsettled' || !a.settled_at) && (st !== 'undelivered' || !a.delivered_at) && (st !== 'past' || a.delivered_at) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
   const list = rows.map(a => ({ id: a.id, requestId: a.request_id, date: a.at, partner: a.partner_id, partnerName: a.partner_name || a.partner_id || '', cardId: a.card_id, name: a.name, number: a.number, set: a.set_code, quantity: a.qty, price: a.unit, amount: a.qty * a.unit, feePct: a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct), settledAt: a.settled_at || null, deliveredAt: a.delivered_at || null }));
   return { rows: list.slice(0, 2000), count: list.length, totals: { qty: list.reduce((s, a) => s + a.quantity, 0), amount: list.reduce((s, a) => s + a.amount, 0), unsettledAmount: list.filter(a => !a.settledAt).reduce((s, a) => s + a.amount, 0), undeliveredQty: list.filter(a => !a.deliveredAt).reduce((s, a) => s + a.quantity, 0) } };
+}
+// Partner view of their own acquisitions: "active" = not handed over yet, "past" = handed over. No fee data.
+async function partnerAcquisitions(env, token, filter) {
+  const u = await partnerOnly(env, token);
+  const tab = (filter || {}).tab === 'past' ? 'past' : 'active';
+  const rows = await all(env, 'SELECT a.qty, a.unit, a.at, a.settled_at, a.delivered_at, r.name, r.number, r.set_code FROM acquisitions a JOIN requests r ON r.id=a.request_id WHERE r.partner_id=?1 ORDER BY a.at DESC', u.id);
+  const mine = rows.filter(a => tab === 'past' ? a.delivered_at : !a.delivered_at);
+  const list = mine.map(a => ({ date: a.at, name: a.name, number: a.number, set: a.set_code, quantity: a.qty, price: a.unit, amount: a.qty * a.unit, settledAt: a.settled_at || null, deliveredAt: a.delivered_at || null }));
+  return { rows: list.slice(0, 2000), count: list.length, other: rows.length - mine.length, totals: { qty: list.reduce((s, a) => s + a.quantity, 0), amount: list.reduce((s, a) => s + a.amount, 0), unsettledAmount: list.filter(a => !a.settledAt).reduce((s, a) => s + a.amount, 0), undeliveredQty: list.filter(a => !a.deliveredAt).reduce((s, a) => s + a.quantity, 0) } };
 }
 async function adminOverview(env, ctx, token) {
   const u = await auth(env, token, true);
@@ -681,6 +690,7 @@ const ACTIONS = {
   raiseMax: [3, (env, ctx, req, a) => raiseMax(env, ctx, ...a)], notifications: [1, (env, ctx, req, a) => notifications(env, ctx, ...a)],
   adminOverview: [1, (env, ctx, req, a) => adminOverview(env, ctx, ...a)], feeReport: [2, (env, ctx, req, a) => feeReport(env, ...a)],
   acquisitionList: [2, (env, ctx, req, a) => acquisitionList(env, ...a)],
+  partnerAcquisitions: [2, (env, ctx, req, a) => partnerAcquisitions(env, ...a)],
   getMarkup: [1, (env, ctx, req, a) => getMarkup(env, ...a)], markupImpact: [2, (env, ctx, req, a) => markupImpact(env, ...a)], adjustRates: [3, (env, ctx, req, a) => adjustRates(env, ...a)], saveMarkup: [2, (env, ctx, req, a) => saveMarkup(env, ctx, ...a)],
   applySignup: [1, (env, ctx, req, a) => applySignup(env, req, ...a)], signupCount: [1, (env, ctx, req, a) => signupCount(env, ...a)], listSignups: [1, (env, ctx, req, a) => listSignups(env, ...a)], decideSignup: [3, (env, ctx, req, a) => decideSignup(env, ...a)], listStaff: [1, (env, ctx, req, a) => listStaff(env, ...a)], setStaff: [3, (env, ctx, req, a) => setStaff(env, ...a)],
   filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
