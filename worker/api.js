@@ -251,9 +251,9 @@ async function refreshCatalog(env, token) {
   if (!r?.ok) fail('Catalog refresh failed.');
   return statusOf(await getMeta(env, ['slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error']));
 }
-async function callGas(env, action, args) {
+async function callGas(env, action, args, timeoutMs = 120000) {
   if (!env.GAS_URL || !env.GAS_KEY) return null;
-  const r = await fetch(env.GAS_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, args, key: env.GAS_KEY }), redirect: 'follow', signal: AbortSignal.timeout(120000) });
+  const r = await fetch(env.GAS_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, args, key: env.GAS_KEY }), redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
   try { return await r.json() } catch { return null }
 }
 
@@ -391,7 +391,7 @@ async function getMarkup(env, token) { await owner(env, token); return markupOk(
 async function markupImpact(env, token, tiers) {
   await owner(env, token);
   const t = markupOk(tiers); if (!t) fail('Invalid markup.');
-  const r = await callGas(env, 'markupImpact', [t]);
+  const r = await callGas(env, 'markupImpact', [t], 40000);
   if (!r?.ok) fail('Catalog refresh failed.');
   return { ...r.result, estWrites: writesFor(r.result), usedWrites: await writesToday(env), writeLimit: writeLimit(env) };
 }
@@ -401,7 +401,8 @@ async function saveMarkup(env, ctx, token, tiers) {
   let cur = null; try { cur = markupOk(JSON.parse((await getMeta(env, ['markup'])).markup || 'null')) } catch { }
   if (JSON.stringify(cur || DEFAULT_MARKUP) === JSON.stringify(t)) return { tiers: t, changed: false, savedAt: Date.now() };
   // Stop a change that would use up today's D1 write allowance (it would block logins and every save until midnight UTC).
-  const imp = await callGas(env, 'markupImpact', [t]).catch(() => null);
+  // Apps Script sometimes answers slowly; the check is only a safeguard, so it never holds up saving.
+  const imp = await callGas(env, 'markupImpact', [t], 8000).catch(() => null);
   if (imp?.ok && writesFor(imp.result) > writeLimit(env) - await writesToday(env)) fail('Daily write limit.');
   await setMeta(env, 'markup', JSON.stringify(t)).run();
   // Apps Script re-imports the source sheet with the new markup (the response does not wait for it).

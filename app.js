@@ -398,8 +398,9 @@ async function markupPage(){
       el.innerHTML='反映中…（'+sec+'秒経過。この画面を開いたままでも、閉じても大丈夫です）';setTimeout(tick,4000)};
     tick()}
   $('mkCheck').onclick=()=>guard(async()=>{if(!validNow())throw Error('Invalid markup.');const el=$('mkImpact');el.hidden=false;el.textContent='確認中…（数秒かかります）';try{el.innerHTML=impactHtml(await rpc('markupImpact',session.token,readTiers()))}catch(e){el.hidden=true;throw e}});
-  $('mkSave').onclick=()=>guard(async()=>{if(!validNow())throw Error('Invalid markup.');const t=readTiers(),r=await rpc('markupImpact',session.token,t);$('mkImpact').hidden=false;$('mkImpact').innerHTML=impactHtml(r);if(r.estWrites>r.writeLimit-r.usedWrites)throw Error('Daily write limit.');
-    if(!confirm('全カードの卸の元価格を作り直します。\n'+impactText(r)+'\n取引先には価格変動として表示されます。保存しますか？'))return;
+  $('mkSave').onclick=()=>guard(async()=>{if(!validNow())throw Error('Invalid markup.');const t=readTiers();let r=null;try{r=await rpc('markupImpact',session.token,t)}catch(e){if(String(e?.message||e)==='Daily write limit.')throw e}
+    if(r){$('mkImpact').hidden=false;$('mkImpact').innerHTML=impactHtml(r);if(r.estWrites>r.writeLimit-r.usedWrites)throw Error('Daily write limit.')}
+    if(!confirm('全カードの卸の元価格を作り直します。\n'+(r?impactText(r):'（影響の計算が間に合わなかったため、件数は表示できません）')+'\n取引先には価格変動として表示されます。保存しますか？'))return;
     const res=await rpc('saveMarkup',session.token,t);tiers=res.tiers;draw();
     if(!res.changed){toast('設定は今と同じなので、変更はありません。');return}
     toast('保存しました。反映しています…');waitApplied(res.savedAt)});
