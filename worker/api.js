@@ -257,6 +257,10 @@ async function callGas(env, action, args) {
   try { return await r.json() } catch { return null }
 }
 
+// Test accounts (default: the partner ID "test"; override with the TEST_PARTNER_IDS variable, comma separated).
+// They are left out of every total: dashboard, fees, per-card aggregation and the acquisitions list (unless asked for).
+const isTestId = (env, id) => String(env.TEST_PARTNER_IDS || 'test').split(',').map(x => x.trim()).filter(Boolean).includes(String(id));
+
 // ---------- requests ----------
 async function requestData(env, u, ctx, onlyIds = null) {
   const where = u.admin ? '' : ' WHERE partner_id=?1', args = u.admin ? [] : [u.id];
@@ -282,7 +286,7 @@ async function requestData(env, u, ctx, onlyIds = null) {
     if (over && !overSince) { overSince = now; fixes.push([r.id, now]) }
     else if (!over && overSince && (u.admin || status !== 'Paused')) { overSince = null; fixes.push([r.id, null]) }
     out.push({
-      id: r.id, cardId: r.card_id, partner: u.admin ? r.partner_id : undefined, partnerName: u.admin ? (partner?.name || r.partner_id) : undefined,
+      id: r.id, cardId: r.card_id, partner: u.admin ? r.partner_id : undefined, partnerName: u.admin ? (partner?.name || r.partner_id) : undefined, test: u.admin ? isTestId(env, r.partner_id) : undefined,
       name: r.name, number: r.number, set: r.set_code, image: c?.image || '', rarity: c?.rarity || '', quantity: qty,
       max: noLimit ? null : eff, maxSpec: spec, maxInvalid: !spec, overBy: over ? current - eff : 0, current, status, rawStatus: r.status, collected,
       remaining: qty === 'UNLIMITED' ? 'UNLIMITED' : Math.max(0, qty - collected),
@@ -550,9 +554,10 @@ async function bootstrap(env, ctx, token) {
 // ---------- store dashboard, acquisitions, broker fee ----------
 function jstMonth(iso) { return jst(new Date(iso)).month }
 function jstDate(iso) { return jst(new Date(iso)).date }
-async function acquisitionRows(env) {
-  return all(env, `SELECT a.id, a.request_id, a.qty, a.unit, a.at, a.fee_pct, a.settled_at, a.delivered_at, r.partner_id, r.card_id, r.name, r.number, r.set_code, p.name partner_name, p.fee_pct partner_fee
+async function acquisitionRows(env, includeTest = false) {
+  const rows = await all(env, `SELECT a.id, a.request_id, a.qty, a.unit, a.at, a.fee_pct, a.settled_at, a.delivered_at, r.partner_id, r.card_id, r.name, r.number, r.set_code, p.name partner_name, p.fee_pct partner_fee
     FROM acquisitions a LEFT JOIN requests r ON r.id=a.request_id LEFT JOIN partners p ON p.id=r.partner_id ORDER BY a.at DESC`);
+  return includeTest ? rows : rows.filter(a => !isTestId(env, a.partner_id));
 }
 const rowFee = a => a.qty * a.unit * (a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct)) / 100;
 function feeTable(rows, month, partners) {
@@ -568,7 +573,8 @@ async function feeReport(env, token, month) {
   await auth(env, token, true);
   if (month && !/^\d{4}-\d{2}$/.test(month)) fail('Invalid request.');
   month = month || jst().month;
-  const [rows, partners] = await Promise.all([acquisitionRows(env), all(env, 'SELECT id, name, fee_pct FROM partners ORDER BY id')]);
+  const [rows, partners0] = await Promise.all([acquisitionRows(env), all(env, 'SELECT id, name, fee_pct FROM partners ORDER BY id')]);
+  const partners = partners0.filter(p => !isTestId(env, p.id));
   const months = [...new Set(rows.map(a => jstMonth(a.at)))].sort().reverse();
   const history = months.map(mo => { const t = feeTable(rows, mo, []); return { month: mo, sales: t.reduce((s, g) => s + g.sales, 0), fee: t.reduce((s, g) => s + g.fee, 0) } });
   const table = feeTable(rows, month, partners);
@@ -577,7 +583,7 @@ async function feeReport(env, token, month) {
 async function acquisitionList(env, token, filter) {
   await auth(env, token, true);
   const f = filter || {}, from = /^\d{4}-\d{2}-\d{2}$/.test(f.from || '') ? f.from : '', to = /^\d{4}-\d{2}-\d{2}$/.test(f.to || '') ? f.to : '', pid = String(f.partner || ''), st = ['unsettled', 'undelivered', 'past'].includes(f.status) ? f.status : '';
-  const rows = (await acquisitionRows(env)).filter(a => (!pid || a.partner_id === pid) && (st !== 'unsettled' || !a.settled_at) && (st !== 'undelivered' || !a.delivered_at) && (st !== 'past' || a.delivered_at) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
+  const rows = (await acquisitionRows(env, Boolean(f.includeTest))).filter(a => (!pid || a.partner_id === pid) && (st !== 'unsettled' || !a.settled_at) && (st !== 'undelivered' || !a.delivered_at) && (st !== 'past' || a.delivered_at) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
   const list = rows.map(a => ({ id: a.id, requestId: a.request_id, date: a.at, partner: a.partner_id, partnerName: a.partner_name || a.partner_id || '', cardId: a.card_id, name: a.name, number: a.number, set: a.set_code, quantity: a.qty, price: a.unit, amount: a.qty * a.unit, feePct: a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct), settledAt: a.settled_at || null, deliveredAt: a.delivered_at || null }));
   return { rows: list.slice(0, 2000), count: list.length, totals: { qty: list.reduce((s, a) => s + a.quantity, 0), amount: list.reduce((s, a) => s + a.amount, 0), unsettledAmount: list.filter(a => !a.settledAt).reduce((s, a) => s + a.amount, 0), undeliveredQty: list.filter(a => !a.deliveredAt).reduce((s, a) => s + a.quantity, 0) } };
 }
@@ -592,7 +598,8 @@ async function partnerAcquisitions(env, token, filter) {
 }
 async function adminOverview(env, ctx, token) {
   const u = await auth(env, token, true);
-  const [list, rows, partners, m] = await Promise.all([requestData(env, u, ctx), acquisitionRows(env), all(env, 'SELECT id, name, active, fee_pct FROM partners ORDER BY id'), getMeta(env, ['slot', 'from_slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error', 'version'])]);
+  const [list0, rows, partners0, m] = await Promise.all([requestData(env, u, ctx), acquisitionRows(env), all(env, 'SELECT id, name, active, fee_pct FROM partners ORDER BY id'), getMeta(env, ['slot', 'from_slot', 'count', 'synced_at', 'catalog_error', 'export_at', 'export_error', 'version'])]);
+  const list = list0.filter(r => !r.test), partners = partners0.filter(p => !isTestId(env, p.id));
   const month = jst().month, monthRows = rows.filter(a => jstMonth(a.at) === month), fees = feeTable(rows, month, partners);
   const per = partners.map(p => {
     const mine = list.filter(r => r.partner === p.id), acq = rows.filter(a => a.partner_id === p.id);
