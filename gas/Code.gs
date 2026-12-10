@@ -529,7 +529,8 @@ function writeTable_(key,rows,textCols){
   ensureGrid_(s,rows.length+1,n);
   s.getRange(1,1,1,n).setValues([HEADERS[key]]);
   if(old>rows.length)s.getRange(rows.length+2,1,old-rows.length,n).clearContent().clearDataValidations();
-  if(rows.length){for(const c of textCols)s.getRange(2,c,rows.length,1).setNumberFormat('@');s.getRange(2,1,rows.length,n).setValues(rows)}
+  // The sheets are written by this script only; old hand-entry validation rules must not reject a mirrored value.
+  if(rows.length){const body=s.getRange(2,1,rows.length,n);body.clearDataValidations();for(const c of textCols)s.getRange(2,c,rows.length,1).setNumberFormat('@');body.setValues(rows)}
 }
 function periodicSync(){
   try{migrateAll_();ensurePushed_();mirror_()}
