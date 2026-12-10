@@ -4,7 +4,7 @@ const SOURCE_ID = P.getProperty("SOURCE_ID");
 // Code uses the English keys below; the partner UI and API stay English.
 const SHEETS = {Partners:'取引先',Requests:'発注依頼',Acquisitions:'確保記録',Favorites:'お気に入り',CatalogSnapshot:'カタログ',PriceLog:'価格履歴',LatestChanges:'直近の価格変動',Entry:'確保入力',PriceView:'取引先別の卸価格',Status:'状況',Wholesale:'卸買取',Settings:'設定',Staff:'スタッフ'};
 const HEADERS = {
-  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）','表示の絞り込み（JSON）'],
+  Partners:['取引先ID','取引先名','パスワード（ハッシュ）','上乗せ率（例 13 ／ 0:15, 1000:12）','有効','上限の既定値','仲介手数料率（%）','表示の絞り込み（JSON）','登録日時'],
   Settings:['項目','値'],
   Staff:['スタッフID','名前','パスワード（ハッシュ）','有効'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
@@ -510,7 +510,7 @@ function ensurePushed_(){
 function mirror_(){
   const d=workerFetch_('/sync/dump','get'),date=v=>v?new Date(v):'';
   lock_(()=>{
-    writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6],p[7]||'']),[4,6,8]);
+    writeTable_('Partners',d.partners.map(p=>[p[0],safe_(p[1]),p[2],p[3],p[4]===true,safe_(p[5]),p[6],p[7]||'',p[8]?new Date(p[8]):'']),[4,6,8]);
     // Kept on the Worker only: the markup tiers. Written here so migrateToWorker can restore them.
     writeTable_('Settings',[['増やす%（JSON）',JSON.stringify(d.markup||DEFAULT_MARKUP)]],[1,2]);
     // Store staff accounts (kept here so migrateToWorker can restore them).
@@ -582,7 +582,7 @@ function migrateToWorker(){
   const fav=sheet_('Favorites'),favs=fav&&fav.getLastRow()>1?fav.getRange(2,1,fav.getLastRow()-1,4).getValues().filter(f=>f[0]&&f[1]).map(f=>[f[0],String(f[1]),f[2]===true,iso(f[3])]):[];
   const plain=v=>String(v??'').replace(/^'/,'');
   workerFetch_('/sync/import?kind=accounts','post',JSON.stringify({
-    partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6]),String(p[7]||'')]),
+    partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6]),String(p[7]||''),iso(p[8])]),
     requests:rows_('Requests').filter(r=>r[0]).map(r=>[r[0],r[1],String(r[2]),plain(r[3]),plain(r[4]),plain(r[5]),r[6],r[7],r[8],iso(r[9])||new Date().toISOString(),iso(r[10])||iso(r[9])||new Date().toISOString(),iso(r[11])]),
     acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5]),iso(a[6]),iso(a[7])]),
     staff:sheet_('Staff')?rows_('Staff').filter(t=>t[0]).map(t=>[t[0],plain(t[1]),t[2],t[3]===true]):undefined,

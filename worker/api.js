@@ -28,8 +28,8 @@ const SCHEMA = [
 ];
 let schemaReady = null;
 // Columns added after the first release. ALTER fails when the column exists, which is fine.
-const COLUMNS = ['ALTER TABLE cards ADD COLUMN reg TEXT', 'ALTER TABLE partners ADD COLUMN filter TEXT', 'ALTER TABLE acquisitions ADD COLUMN settled_at TEXT', 'ALTER TABLE acquisitions ADD COLUMN delivered_at TEXT'];
-function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).then(() => Promise.all(COLUMNS.map(c => env.DB.prepare(c).run().catch(() => null)))).catch(e => { schemaReady = null; throw e }) }
+const COLUMNS = ['ALTER TABLE cards ADD COLUMN reg TEXT', 'ALTER TABLE partners ADD COLUMN filter TEXT', 'ALTER TABLE partners ADD COLUMN created_at TEXT', 'ALTER TABLE acquisitions ADD COLUMN settled_at TEXT', 'ALTER TABLE acquisitions ADD COLUMN delivered_at TEXT'];
+function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).then(() => Promise.all(COLUMNS.map(c => env.DB.prepare(c).run().catch(() => null)))).then(() => env.DB.prepare('UPDATE partners SET created_at=COALESCE(MIN((SELECT MIN(created_at) FROM requests r WHERE r.partner_id=partners.id), updated_at), updated_at) WHERE created_at IS NULL').run()).catch(e => { schemaReady = null; throw e }) }
 
 // ---------- small helpers ----------
 class UserError extends Error {}
@@ -443,8 +443,8 @@ async function savePartner(env, token, input) {
   if ((!existing || pass) && pass.length < 8) fail('Password must have at least 8 characters.');
   if (pass.length > 256) fail('Password too long.');
   const hash = pass ? await hmac(m.pepper, id + '\n' + pass) : existing.hash;
-  await run(env, 'INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, rates=excluded.rates, active=excluded.active, fee_pct=COALESCE(?,partners.fee_pct), updated_at=excluded.updated_at, filter=excluded.filter',
-    id, name, hash, formatRates(rates), input.active ? 1 : 0, existing?.default_max ?? null, fee ?? DEFAULT_FEE_PCT, nowIso(), filter ? JSON.stringify(filter) : null, fee);
+  await run(env, 'INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, rates=excluded.rates, active=excluded.active, fee_pct=COALESCE(?,partners.fee_pct), updated_at=excluded.updated_at, filter=excluded.filter',
+    id, name, hash, formatRates(rates), input.active ? 1 : 0, existing?.default_max ?? null, fee ?? DEFAULT_FEE_PCT, nowIso(), filter ? JSON.stringify(filter) : null, nowIso(), fee);
   return true;
 }
 // ---------- sign-up applications ----------
@@ -485,7 +485,7 @@ async function decideSignup(env, token, id, decision) {
   // New partners start at the default markup; the owner can change rates, filters and fee in 取引先管理 afterwards.
   const add = r.kind === 'staff'
     ? env.DB.prepare('INSERT INTO staff(id,name,hash,active,updated_at) VALUES(?,?,?,1,?)').bind(r.id, r.name, r.hash, nowIso())
-    : env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,1,NULL,?,?,NULL)').bind(r.id, r.name, r.hash, formatRates([{ min: 0, pct: 10 }]), DEFAULT_FEE_PCT, nowIso());
+    : env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter,created_at) VALUES(?,?,?,?,1,NULL,?,?,NULL,?)').bind(r.id, r.name, r.hash, formatRates([{ min: 0, pct: 10 }]), DEFAULT_FEE_PCT, nowIso(), nowIso());
   await env.DB.batch([add, env.DB.prepare('DELETE FROM signups WHERE id=?').bind(r.id)]);
   return true;
 }
@@ -525,10 +525,12 @@ async function cardHistory(env, token, id) {
   const m = await catalogState(env);
   const [card, log] = await env.DB.batch([env.DB.prepare('SELECT name, base, rarity, reg FROM cards WHERE id=? AND removed=0').bind(id), env.DB.prepare('SELECT slot, base FROM price_log WHERE card_id=? ORDER BY slot').bind(id)]);
   const c = card.results[0]; if (!c || !allowed(u.filter, c.base, c.rarity, c.reg)) fail('Card unavailable. Refresh the catalog.');
+  // Only the time since this wholesale account was registered is shown.
+  const reg = (await first(env, 'SELECT created_at FROM partners WHERE id=?', u.id))?.created_at, since = reg && !isNaN(Date.parse(reg)) ? jst(new Date(reg)).date : null;
   const entries = log.results, points = []; let j = 0, last = null;
-  for (const slot of recentSlots(m.slot, 800)) { while (j < entries.length && entries[j].slot <= slot) { last = entries[j].base; j++ } if (last > 0) points.push({ date: slot, price: price(last, u.rates) }) }
+  for (const slot of recentSlots(m.slot, 800)) { while (j < entries.length && entries[j].slot <= slot) { last = entries[j].base; j++ } if (last > 0 && (!since || slot.slice(0, 10) >= since)) points.push({ date: slot, price: price(last, u.rates) }) }
   points.push({ date: m.slot, price: price(c.base, u.rates) });
-  return { name: c.name, points };
+  return { name: c.name, points, since };
 }
 async function notificationsFor(env, ctx, u, m) {
   const none = { slot: m.slot, since: null, items: [] };
@@ -660,7 +662,7 @@ async function syncDump(env) {
   return {
     markup: mk || DEFAULT_MARKUP,
     staff: st.results.map(x => [x.id, x.name, x.hash, x.active === 1]),
-    partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT, x.filter || '']),
+    partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT, x.filter || '', x.created_at || '']),
     requests: r.results.map(x => { const spec = maxSpec(x.max_spec); return [x.id, x.partner_id, x.card_id, x.name, x.number, x.set_code, x.quantity == null ? UNLIMITED_JA : x.quantity, spec ? maxText(spec) : '', STATUS_JA[x.status] || x.status, x.created_at, x.updated_at, x.over_since || ''] }),
     acquisitions: a.results.map(x => [x.id, x.request_id, x.qty, x.unit, x.at, x.fee_pct ?? '', x.settled_at || '', x.delivered_at || ''])
   };
@@ -672,7 +674,7 @@ async function syncImport(env, kind, body) {
   if (kind === 'meta') { for (const [k, v] of Object.entries(x)) if (['from_slot', 'pepper', 'admin_id', 'admin_hash'].includes(k)) s.push(setMeta(env, k, v)); if (x.markup) { let mk = null; try { mk = markupOk(typeof x.markup === 'string' ? JSON.parse(x.markup) : x.markup) } catch { } if (mk) s.push(setMeta(env, 'markup', JSON.stringify(mk))) } }
   if (kind === 'accounts') {
     s.push(env.DB.prepare('DELETE FROM partners'), env.DB.prepare('DELETE FROM requests'), env.DB.prepare('DELETE FROM acquisitions'), env.DB.prepare('DELETE FROM favorites'));
-    for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso(), (f => f ? JSON.stringify(f) : null)(parseFilter(p[7]))));
+    for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso(), (f => f ? JSON.stringify(f) : null)(parseFilter(p[7])), p[8] && !isNaN(Date.parse(p[8])) ? new Date(p[8]).toISOString() : null));
     if (Array.isArray(x.staff)) { s.push(env.DB.prepare('DELETE FROM staff')); for (const t of x.staff) s.push(env.DB.prepare('INSERT INTO staff(id,name,hash,active,updated_at) VALUES(?,?,?,?,?)').bind(t[0], t[1], t[2], t[3] ? 1 : 0, nowIso())) }
     for (const r of x.requests) { const spec = maxSpec(r[7]); s.push(env.DB.prepare('INSERT INTO requests(id,partner_id,card_id,name,number,set_code,quantity,max_spec,status,created_at,updated_at,over_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(r[0], r[1], r[2], r[3], r[4], r[5], r[6] === 'UNLIMITED' ? null : Number(r[6]), spec ? JSON.stringify(spec) : String(r[7] ?? ''), r[8], r[9], r[10], r[11] || null)) }
     for (const a of x.acquisitions) s.push(env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct,settled_at,delivered_at) VALUES(?,?,?,?,?,?,?,?)').bind(a[0], a[1], Number(a[2]), Number(a[3]), a[4], a[5] === '' || a[5] == null ? null : Number(a[5]), a[6] || null, a[7] || null));
