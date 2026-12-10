@@ -291,7 +291,7 @@ async function requestData(env, u, ctx, onlyIds = null) {
       max: noLimit ? null : eff, maxSpec: spec, maxInvalid: !spec, overBy: over ? current - eff : 0, current, status, rawStatus: r.status, collected,
       remaining: qty === 'UNLIMITED' ? 'UNLIMITED' : Math.max(0, qty - collected),
       total: a.reduce((s, x) => s + x.qty * x.unit, 0),
-      base: u.admin ? c?.base : undefined, buyCap: u.admin && rates ? (noLimit ? null : buyCap(eff, rates)) : undefined,
+      base: u.admin ? c?.base : undefined, rates: u.admin && rates ? rates : undefined, buyCap: u.admin && rates ? (noLimit ? null : buyCap(eff, rates)) : undefined,
       eligible: u.admin ? Boolean(partner?.active === 1 && r.status === 'ACTIVE' && (qty === 'UNLIMITED' || collected < qty)) : undefined,
       created: r.created_at, updated: u.admin ? r.updated_at : undefined, overSince: over ? overSince : null,
       feePct: u.admin ? partnerFee : undefined,
