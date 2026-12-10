@@ -7,7 +7,7 @@ const DEFAULT_FEE_PCT = 3;
 const SESSION_MS = 24 * 60 * 60 * 1000;
 const PART_SIZE = 4000; // cards per public catalog part (each part stays well below D1's 2 MB value limit)
 const UNLIMITED_JA = '無制限', STATUS_JA = { ACTIVE: '有効', PAUSED: '一時停止', CANCELLED: 'キャンセル' };
-const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff']);
+const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff', 'markAcquisitions']);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)`,
@@ -28,7 +28,7 @@ const SCHEMA = [
 ];
 let schemaReady = null;
 // Columns added after the first release. ALTER fails when the column exists, which is fine.
-const COLUMNS = ['ALTER TABLE cards ADD COLUMN reg TEXT', 'ALTER TABLE partners ADD COLUMN filter TEXT'];
+const COLUMNS = ['ALTER TABLE cards ADD COLUMN reg TEXT', 'ALTER TABLE partners ADD COLUMN filter TEXT', 'ALTER TABLE acquisitions ADD COLUMN settled_at TEXT', 'ALTER TABLE acquisitions ADD COLUMN delivered_at TEXT'];
 function ensureSchema(env) { return schemaReady ||= env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).then(() => Promise.all(COLUMNS.map(c => env.DB.prepare(c).run().catch(() => null)))).catch(e => { schemaReady = null; throw e }) }
 
 // ---------- small helpers ----------
@@ -292,7 +292,7 @@ async function requestData(env, u, ctx, onlyIds = null) {
       created: r.created_at, updated: u.admin ? r.updated_at : undefined, overSince: over ? overSince : null,
       feePct: u.admin ? partnerFee : undefined,
       fee: u.admin ? Math.floor(a.reduce((s, x) => s + x.qty * x.unit * (x.fee_pct == null ? partnerFee : feePct(x.fee_pct)) / 100, 0) + 1e-9) : undefined,
-      acquisitions: a.map(x => ({ id: u.admin ? x.id : undefined, quantity: x.qty, price: x.unit, date: x.at }))
+      acquisitions: a.map(x => ({ id: u.admin ? x.id : undefined, quantity: x.qty, price: x.unit, date: x.at, settled: Boolean(x.settled_at), delivered: Boolean(x.delivered_at) }))
     });
   }
   if (fixes.length) { const p = env.DB.batch(fixes.map(([id, v]) => env.DB.prepare('UPDATE requests SET over_since=? WHERE id=?').bind(v, id))); ctx ? ctx.waitUntil(p) : await p }
@@ -345,6 +345,14 @@ async function recordAcquisition(env, token, id, qty, unit, at) {
   if (unit > effectiveMax(r.maxSpec, r.current)) fail('Price exceeds maximum.');
   await run(env, 'INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)', uuid(), r.id, qty, unit, when.toISOString(), r.feePct);
   return true;
+}
+// Settlement (精算) happens about weekly and hand-over (受け渡し) monthly; each record is checked off separately.
+async function markAcquisitions(env, token, ids, field, on) {
+  await auth(env, token, true);
+  if (!Array.isArray(ids) || !ids.length || ids.length > 2000 || ids.some(i => typeof i !== 'string' || i.length > 100) || !['settled', 'delivered'].includes(field) || typeof on !== 'boolean') fail('Invalid request.');
+  const col = field === 'settled' ? 'settled_at' : 'delivered_at';
+  const r = await run(env, `UPDATE acquisitions SET ${col}=?1 WHERE id IN (SELECT value FROM json_each(?2)) AND ${col} IS ${on ? '' : 'NOT '}NULL`, on ? nowIso() : null, JSON.stringify(ids));
+  return r.meta.changes;
 }
 async function deleteAcquisition(env, token, id) { await auth(env, token, true); const r = await run(env, 'DELETE FROM acquisitions WHERE id=?', String(id)); if (!r.meta.changes) fail('Record not found.'); return true }
 
@@ -543,7 +551,7 @@ async function bootstrap(env, ctx, token) {
 function jstMonth(iso) { return jst(new Date(iso)).month }
 function jstDate(iso) { return jst(new Date(iso)).date }
 async function acquisitionRows(env) {
-  return all(env, `SELECT a.id, a.request_id, a.qty, a.unit, a.at, a.fee_pct, r.partner_id, r.card_id, r.name, r.number, r.set_code, p.name partner_name, p.fee_pct partner_fee
+  return all(env, `SELECT a.id, a.request_id, a.qty, a.unit, a.at, a.fee_pct, a.settled_at, a.delivered_at, r.partner_id, r.card_id, r.name, r.number, r.set_code, p.name partner_name, p.fee_pct partner_fee
     FROM acquisitions a LEFT JOIN requests r ON r.id=a.request_id LEFT JOIN partners p ON p.id=r.partner_id ORDER BY a.at DESC`);
 }
 const rowFee = a => a.qty * a.unit * (a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct)) / 100;
@@ -568,10 +576,10 @@ async function feeReport(env, token, month) {
 }
 async function acquisitionList(env, token, filter) {
   await auth(env, token, true);
-  const f = filter || {}, from = /^\d{4}-\d{2}-\d{2}$/.test(f.from || '') ? f.from : '', to = /^\d{4}-\d{2}-\d{2}$/.test(f.to || '') ? f.to : '', pid = String(f.partner || '');
-  const rows = (await acquisitionRows(env)).filter(a => (!pid || a.partner_id === pid) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
-  const list = rows.map(a => ({ id: a.id, requestId: a.request_id, date: a.at, partner: a.partner_id, partnerName: a.partner_name || a.partner_id || '', cardId: a.card_id, name: a.name, number: a.number, set: a.set_code, quantity: a.qty, price: a.unit, amount: a.qty * a.unit, feePct: a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct) }));
-  return { rows: list.slice(0, 2000), count: list.length, totals: { qty: list.reduce((s, a) => s + a.quantity, 0), amount: list.reduce((s, a) => s + a.amount, 0) } };
+  const f = filter || {}, from = /^\d{4}-\d{2}-\d{2}$/.test(f.from || '') ? f.from : '', to = /^\d{4}-\d{2}-\d{2}$/.test(f.to || '') ? f.to : '', pid = String(f.partner || ''), st = f.status === 'unsettled' || f.status === 'undelivered' ? f.status : '';
+  const rows = (await acquisitionRows(env)).filter(a => (!pid || a.partner_id === pid) && (st !== 'unsettled' || !a.settled_at) && (st !== 'undelivered' || !a.delivered_at) && (!from || jstDate(a.at) >= from) && (!to || jstDate(a.at) <= to));
+  const list = rows.map(a => ({ id: a.id, requestId: a.request_id, date: a.at, partner: a.partner_id, partnerName: a.partner_name || a.partner_id || '', cardId: a.card_id, name: a.name, number: a.number, set: a.set_code, quantity: a.qty, price: a.unit, amount: a.qty * a.unit, feePct: a.fee_pct == null ? feePct(a.partner_fee) : feePct(a.fee_pct), settledAt: a.settled_at || null, deliveredAt: a.delivered_at || null }));
+  return { rows: list.slice(0, 2000), count: list.length, totals: { qty: list.reduce((s, a) => s + a.quantity, 0), amount: list.reduce((s, a) => s + a.amount, 0), unsettledAmount: list.filter(a => !a.settledAt).reduce((s, a) => s + a.amount, 0), undeliveredQty: list.filter(a => !a.deliveredAt).reduce((s, a) => s + a.quantity, 0) } };
 }
 async function adminOverview(env, ctx, token) {
   const u = await auth(env, token, true);
@@ -638,7 +646,7 @@ async function syncDump(env) {
     staff: st.results.map(x => [x.id, x.name, x.hash, x.active === 1]),
     partners: p.results.map(x => [x.id, x.name, x.hash, x.rates, x.active === 1, x.default_max || '', x.fee_pct ?? DEFAULT_FEE_PCT, x.filter || '']),
     requests: r.results.map(x => { const spec = maxSpec(x.max_spec); return [x.id, x.partner_id, x.card_id, x.name, x.number, x.set_code, x.quantity == null ? UNLIMITED_JA : x.quantity, spec ? maxText(spec) : '', STATUS_JA[x.status] || x.status, x.created_at, x.updated_at, x.over_since || ''] }),
-    acquisitions: a.results.map(x => [x.id, x.request_id, x.qty, x.unit, x.at, x.fee_pct ?? ''])
+    acquisitions: a.results.map(x => [x.id, x.request_id, x.qty, x.unit, x.at, x.fee_pct ?? '', x.settled_at || '', x.delivered_at || ''])
   };
 }
 // One-time import from the spreadsheet (accounts and requests) and of the price log.
@@ -651,7 +659,7 @@ async function syncImport(env, kind, body) {
     for (const p of x.partners) s.push(env.DB.prepare('INSERT INTO partners(id,name,hash,rates,active,default_max,fee_pct,updated_at,filter) VALUES(?,?,?,?,?,?,?,?,?)').bind(p[0], p[1], p[2], p[3], p[4] ? 1 : 0, p[5] || null, p[6] === '' || p[6] == null ? DEFAULT_FEE_PCT : Number(p[6]), nowIso(), (f => f ? JSON.stringify(f) : null)(parseFilter(p[7]))));
     if (Array.isArray(x.staff)) { s.push(env.DB.prepare('DELETE FROM staff')); for (const t of x.staff) s.push(env.DB.prepare('INSERT INTO staff(id,name,hash,active,updated_at) VALUES(?,?,?,?,?)').bind(t[0], t[1], t[2], t[3] ? 1 : 0, nowIso())) }
     for (const r of x.requests) { const spec = maxSpec(r[7]); s.push(env.DB.prepare('INSERT INTO requests(id,partner_id,card_id,name,number,set_code,quantity,max_spec,status,created_at,updated_at,over_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(r[0], r[1], r[2], r[3], r[4], r[5], r[6] === 'UNLIMITED' ? null : Number(r[6]), spec ? JSON.stringify(spec) : String(r[7] ?? ''), r[8], r[9], r[10], r[11] || null)) }
-    for (const a of x.acquisitions) s.push(env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(a[0], a[1], Number(a[2]), Number(a[3]), a[4], a[5] === '' || a[5] == null ? null : Number(a[5])));
+    for (const a of x.acquisitions) s.push(env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct,settled_at,delivered_at) VALUES(?,?,?,?,?,?,?,?)').bind(a[0], a[1], Number(a[2]), Number(a[3]), a[4], a[5] === '' || a[5] == null ? null : Number(a[5]), a[6] || null, a[7] || null));
     for (const f of x.favorites) s.push(env.DB.prepare('INSERT OR REPLACE INTO favorites(partner_id,card_id,active,updated_at) VALUES(?,?,?,?)').bind(f[0], f[1], f[2] ? 1 : 0, f[3] || nowIso()));
   }
   if (s.length) await env.DB.batch(s);
@@ -664,7 +672,7 @@ const ACTIONS = {
   bootstrap: [1, (env, ctx, req, a) => bootstrap(env, ctx, ...a)], getPrices: [2, (env, ctx, req, a) => getPrices(env, a[0])],
   submitRequests: [2, (env, ctx, req, a) => submitRequests(env, ...a)], listRequests: [1, (env, ctx, req, a) => listRequests(env, ctx, ...a)],
   updateRequest: [5, (env, ctx, req, a) => updateRequest(env, ...a)], recordAcquisition: [4, (env, ctx, req, a) => recordAcquisition(env, ...a)],
-  deleteAcquisition: [2, (env, ctx, req, a) => deleteAcquisition(env, ...a)], listPartners: [1, (env, ctx, req, a) => listPartners(env, ...a)],
+  markAcquisitions: [4, (env, ctx, req, a) => markAcquisitions(env, ...a)], deleteAcquisition: [2, (env, ctx, req, a) => deleteAcquisition(env, ...a)], listPartners: [1, (env, ctx, req, a) => listPartners(env, ...a)],
   savePartner: [2, (env, ctx, req, a) => savePartner(env, ...a)], getFavorites: [1, (env, ctx, req, a) => getFavorites(env, ...a)],
   setFavorite: [3, (env, ctx, req, a) => setFavorite(env, ...a)], previewPrices: [3, (env, ctx, req, a) => previewPrices(env, a[0], a[1])],
   priceChanges: [1, (env, ctx, req, a) => priceChanges(env, ...a)], cardHistory: [2, (env, ctx, req, a) => cardHistory(env, ...a)],

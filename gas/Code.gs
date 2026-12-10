@@ -8,7 +8,7 @@ const HEADERS = {
   Settings:['項目','値'],
   Staff:['スタッフID','名前','パスワード（ハッシュ）','有効'],
   Requests:['依頼ID','取引先ID','カードID','カード名','型番','セット','数量','上限単価（円）','状態','作成日時','更新日時','上限超過の開始（自動）'],
-  Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時','仲介手数料率（%）'],
+  Acquisitions:['記録ID','依頼ID','枚数','確定単価（円）','確保日時','仲介手数料率（%）','精算完了日時','受け渡し完了日時'],
   Favorites:['取引先ID','カードID','有効','更新日時'],
   CatalogSnapshot:['カードID','元価格（円）','カード情報（JSON）'],   // row 2 holds {slot,version,count}
   PriceLog:['時点','カードID','元価格（円）'],                        // one row per price change (0 = removed)
@@ -516,7 +516,7 @@ function mirror_(){
     // Store staff accounts (kept here so migrateToWorker can restore them).
     writeTable_('Staff',(d.staff||[]).map(t=>[t[0],safe_(t[1]),t[2],t[3]===true]),[2]);
     writeTable_('Requests',d.requests.map(r=>[r[0],r[1],r[2],textCell_(r[3]),textCell_(r[4]),textCell_(r[5]),r[6],r[7],r[8],date(r[9]),date(r[10]),date(r[11])]),[3,4,5,6]);
-    writeTable_('Acquisitions',d.acquisitions.map(a=>[a[0],a[1],a[2],a[3],date(a[4]),a[5]]),[]);
+    writeTable_('Acquisitions',d.acquisitions.map(a=>[a[0],a[1],a[2],a[3],date(a[4]),a[5],date(a[6]),date(a[7])]),[]);
     const ps=sheet_('Partners');if(d.partners.length)ps.getRange(2,5,d.partners.length,1).insertCheckboxes();
     SpreadsheetApp.flush();
   });
@@ -583,7 +583,7 @@ function migrateToWorker(){
   workerFetch_('/sync/import?kind=accounts','post',JSON.stringify({
     partners:rows_('Partners').filter(p=>p[0]).map(p=>[p[0],plain(p[1]),p[2],String(p[3]),p[4]===true,plain(p[5]),p[6]===''?'':Number(p[6]),String(p[7]||'')]),
     requests:rows_('Requests').filter(r=>r[0]).map(r=>[r[0],r[1],String(r[2]),plain(r[3]),plain(r[4]),plain(r[5]),r[6],r[7],r[8],iso(r[9])||new Date().toISOString(),iso(r[10])||iso(r[9])||new Date().toISOString(),iso(r[11])]),
-    acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5])]),
+    acquisitions:rows_('Acquisitions').filter(a=>a[0]).map(a=>[a[0],a[1],Number(a[2]),Number(a[3]),iso(a[4])||new Date().toISOString(),a[5]===''?'':Number(a[5]),iso(a[6]),iso(a[7])]),
     staff:sheet_('Staff')?rows_('Staff').filter(t=>t[0]).map(t=>[t[0],plain(t[1]),t[2],t[3]===true]):undefined,
     favorites:favs}));
   mirror_();
