@@ -160,7 +160,7 @@ async function login(env, req, id, password) {
     env.DB.prepare('DELETE FROM fails WHERE key=? OR expires_at<?').bind(kId, now),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),
     env.DB.prepare('INSERT INTO sessions(key,account,credential,expires_at) VALUES(?,?,?,?)').bind(await sha(token), id, expected, expiresAt)]);
-  return { token, role: admin || staff ? 'admin' : 'partner', owner: admin, name: admin ? 'Administrator' : (partner || staff).name, accountId: id, expiresAt };
+  return { token, role: admin || staff ? 'admin' : 'partner', owner: Boolean(admin || staff), name: admin ? 'Administrator' : (partner || staff).name, accountId: id, expiresAt };
 }
 async function auth(env, token, admin = false) {
   if (typeof token !== 'string' || !/^[-a-f0-9]{72}$/.test(token)) fail('Sign in again.');
@@ -175,7 +175,7 @@ async function auth(env, token, admin = false) {
   const p = await first(env, 'SELECT * FROM partners WHERE id=? AND active=1', s.account);
   if (!p) {
     const st = await first(env, 'SELECT * FROM staff WHERE id=? AND active=1', s.account);
-    if (st && eq(s.credential, st.hash)) return { id: st.id, name: st.name, admin: true, owner: false };
+    if (st && eq(s.credential, st.hash)) return { id: st.id, name: st.name, admin: true, owner: true };
     await run(env, 'DELETE FROM sessions WHERE key=?', key); fail(st ? 'Sign in again.' : 'Account disabled.');
   }
   if (admin) fail('Sign in again.');
