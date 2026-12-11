@@ -416,3 +416,14 @@ function downloadRequestsCsv(records){
   const text='\ufeff'+[head,...rows].map(a=>a.map(csvCell).join(',')).join('\r\n');
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));a.download='requests-'+new Date().toISOString().slice(0,10)+'.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
+
+// スマホ表示用：表の各セルに見出し名（data-label）を付ける。CSS が700px以下で「1行＝1枚のカード」に並べ替えるときに使う。
+(()=>{
+  let queued=false;
+  const label=()=>{queued=false;document.querySelectorAll('#view table').forEach(t=>{
+    const heads=[...t.querySelectorAll('thead th')].map(h=>h.textContent.trim());
+    if(!heads.length)return;
+    t.querySelectorAll('tbody tr').forEach(tr=>{if(tr.dataset.lbl)return;tr.dataset.lbl='1';let i=0;[...tr.children].forEach(td=>{if(td.tagName!=='TD')return;const span=Number(td.getAttribute('colspan')||1);if(span===1&&heads[i]&&!td.hasAttribute('data-label'))td.setAttribute('data-label',heads[i]);i+=span})})})};
+  const q=()=>{if(!queued){queued=true;requestAnimationFrame(label)}};
+  new MutationObserver(q).observe(document.body,{childList:true,subtree:true});q();
+})();

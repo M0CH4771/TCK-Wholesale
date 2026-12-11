@@ -145,3 +145,66 @@ button.link{background:none;border:0;color:inherit;text-decoration:underline;pad
 .lt{font-size:13px}.lt th,.lt td{padding:8px 6px;vertical-align:middle}.lt th{white-space:nowrap}.lt small{display:block;color:var(--muted);font-size:11px;margin-top:2px}.lt .num{text-align:right;white-space:nowrap}.lt .nowrap{white-space:nowrap}.lt .cardcell{min-width:170px;max-width:260px}.lt .actions button{margin:1px 2px}.lt tr.over>td{background:#fff6f1}.lt tr.closed>td{opacity:.72}.lt .detail>td{background:#faf8f6}.lt .detail table{margin:0}.lt img.thumb{width:36px;height:50px;object-fit:contain;background:#f1efed;border-radius:4px;flex:none}.lt .cart-heading{display:flex;align-items:center;gap:10px}.lt .q{width:90px}.lt .max-editor input,.lt .max-editor select{width:auto;min-width:0}.lt .max-editor input{width:90px}.lt td.max-wrap{min-width:260px}.lt .over-note{max-width:260px}.lt .check{margin-top:4px}
 .tablewrap:has(>.lt),.tablewrap:has(>table.lt){background:#fff;border:1px solid var(--line);border-radius:12px;margin:8px 0}
 main:has(.lt){max-width:1440px}
+
+/* ---- スマホ表示（700px以下）：表の1行を1枚のカードにして、項目名を付けて縦に並べる ---- */
+@media(max-width:700px){
+  main{padding:12px 10px 80px}
+  h1{font-size:22px}
+  header{padding:12px 14px}
+  #view .tablewrap{overflow:visible;background:none!important;border:0!important;margin:6px 0!important}
+  #view table,#view table tbody{display:block;width:100%}
+  #view table thead{display:none}
+  #view table tr{display:block;background:#fff;border:1px solid var(--line);border-radius:12px;margin:0 0 10px;padding:6px 12px}
+  #view table tr.over{background:#fff8f3}#view table tr.closed{opacity:.6}
+  #view table tr[hidden]{display:none}
+  #view table td{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border:0;border-bottom:1px solid #f0ece8;padding:7px 0;text-align:right;min-width:0;max-width:none;white-space:normal!important;font-size:13px}
+  #view table td:last-child{border-bottom:0}
+  #view table td::before{content:attr(data-label);flex:0 0 34%;max-width:34%;text-align:left;font-size:11px;font-weight:bold;color:var(--muted);padding-top:2px}
+  #view table td:not([data-label])::before,#view table td[data-label=""]::before{display:none}
+  #view table td:not([data-label]),#view table td[data-label=""]{display:block;text-align:left}
+  #view table td>*{min-width:0;flex:0 0 auto;max-width:100%}
+  #view table td strong,#view table td .pill{white-space:nowrap}
+  #view table td{flex-wrap:wrap;justify-content:flex-end;column-gap:8px}
+  #view table td::before{margin-right:auto}
+  #view table td small{flex-basis:100%}
+  #view table td:has(.rec){flex-direction:column;align-items:stretch}
+  #view table td:has(.rec)::before{flex:none;max-width:none;margin-bottom:4px}
+  #view table td .rec{justify-content:flex-start}
+  #view table td .rec .ub{text-align:left}
+  #view table td:not([data-label]):has(>input[type=checkbox]){display:flex;justify-content:flex-start;padding:4px 0;min-height:0;height:auto}
+  #view table td.cardcell{display:block;text-align:left;min-width:0;max-width:none;font-size:14px;padding-top:8px}
+  #view table td.cardcell::before{display:none}
+  #view table td.num,#view table td.nowrap{text-align:right}
+  #view table td small{display:block;text-align:right;margin-top:2px}
+  #view table td .pill{max-width:none}
+  #view table td.cardcell small{text-align:left}
+  #view table td .rec{display:flex;flex-wrap:wrap;gap:6px;align-items:center;white-space:normal}
+  #view table td .rec input{width:84px;font-size:16px;padding:9px}
+  #view table td .rec .rq{width:64px}
+  #view table td .rec .ub{flex-basis:100%}
+  #view table td .rec button{padding:10px 18px}
+  #view table td.actions,#view table td.acts{flex-wrap:wrap;justify-content:flex-end}
+  #view table td button{min-height:40px}
+  #view table td button.small{padding:9px 12px;font-size:13px}
+  #view table td input[type=checkbox]{width:22px;height:22px}
+  #view table td input:not([type=checkbox]),#view table td select{font-size:16px}
+  .histline{flex-wrap:wrap;gap:6px 12px}
+  button,.nav button{min-height:42px}
+  input,select{font-size:16px;min-height:42px}
+  .nav{gap:6px}
+  .toast{bottom:12px;font-size:13px}
+  .modal{max-width:100vw}
+}
+@media(max-width:700px){
+  #view .filters,#view form.filters{display:grid;grid-template-columns:1fr 1fr!important;gap:10px}
+  #view .filters>.searchfield,#view .filters>button,#view .filters>.check,#view .filters>input:only-of-type{grid-column:1/-1}
+  #view .filters button{white-space:nowrap}
+  #view .row:not(.request-filters)>select,#view .row:not(.request-filters)>input,#view .row:not(.request-filters)>label,#view .row:not(.request-filters)>div{flex:1 1 40%;min-width:0;max-width:100%}
+  #view .row:not(.request-filters){max-width:100%}
+  #view .row:not(.request-filters)>.check{flex-basis:100%}
+  #view .row:not(.request-filters)>button{flex:1 1 100%}
+  #view .filters>*,#view .row>*{min-width:0}
+  #view .filters>.check,#view .filters>label{white-space:normal}
+  #view label.date-field{display:block;font-weight:bold;font-size:12px}
+  #view label.date-field input{margin-top:4px}
+}
