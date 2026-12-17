@@ -23,7 +23,7 @@ const MIN_CATALOG_RATIO = 0.9;   // refuse a refresh that loses more than 10% of
 const REFRESH_BACKOFF_SEC = 300; // wait 5 minutes before retrying a failed/refused refresh
              // set by doPost from the Worker (trusted only after the API key check)
 let EXPORT_PENDING = false;      // set when requests, acquisitions, partner rates or base prices change
-// Collection list: written to 「集荷リスト」 here and, when Script property EXPORT_ID is set, to 「卸依頼（自動）」 in that spreadsheet.
+// Collection list: written to 「集荷リスト」 here and, when Script property EXPORT_ID is set, to 「卸依頼（自動）」 in each spreadsheet listed there (several IDs may be separated by commas).
 const COLLECTION_SHEET = '集荷リスト', EXPORT_SHEET = '卸依頼（自動）';
 // Broker fee: a share of each partner's sales (確定単価 × 枚数) paid to the intermediary. Never sent to partners.
 const DEFAULT_FEE_PCT = 3;
@@ -375,10 +375,15 @@ function exportCollection_(){
       const list=data_({admin:true});
       const rows=collectionRows_(list),stamp=Utilities.formatDate(new Date(),'Asia/Tokyo','yyyy/MM/dd HH:mm');
       writeCollection_(collectionSheet_(SpreadsheetApp.openById(P.getProperty('DATA_ID')),COLLECTION_SHEET),rows,stamp);
-      const ext=P.getProperty('EXPORT_ID');
-      if(ext)writeCollection_(collectionSheet_(SpreadsheetApp.openById(ext),EXPORT_SHEET),rows,stamp);
+      // EXPORT_ID may hold several spreadsheet IDs separated by commas, spaces or line breaks; each one gets its own 卸依頼（自動） tab.
+      const failed=[];
+      for(const id of String(P.getProperty('EXPORT_ID')||'').split(/[\s,、]+/).filter(Boolean)){
+        try{writeCollection_(collectionSheet_(SpreadsheetApp.openById(id),EXPORT_SHEET),rows,stamp)}
+        catch(err){failed.push(id.slice(0,8)+'…: '+String(err?.message||err).slice(0,120))}
+      }
       SpreadsheetApp.flush();
       P.setProperty('wholesale_export_at',stamp);
+      if(failed.length)throw new Error('Export failed for '+failed.join(' / '));
     });
     if(P.getProperty('wholesale_export_error'))P.deleteProperty('wholesale_export_error');
   }catch(err){
