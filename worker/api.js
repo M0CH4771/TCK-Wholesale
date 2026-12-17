@@ -3,16 +3,11 @@
 // Apps Script reads the source price sheet twice a day and pushes it here (/sync/cards, /sync/commit), and mirrors
 // partners / requests / acquisitions to the private spreadsheet from /sync/dump after every change.
 const ORIGIN = 'https://m0ch4771.github.io';
-// The employee buyback site (no sign-in) may call only these two actions: list wanted cards and record 素体 purchases.
-const STAFF_ORIGIN = 'https://mocha0908.github.io';
-const STAFF_ACTIONS = new Set(['sotaiList', 'sotaiRecord']);
-const STAFF_RECORD_LIMIT = 60; // records per IP per 10 minutes
-const STAFF_QTY_MAX = 100; // cards per record
 const DEFAULT_FEE_PCT = 3;
 const SESSION_MS = 24 * 60 * 60 * 1000;
 const PART_SIZE = 4000; // cards per public catalog part (each part stays well below D1's 2 MB value limit)
 const UNLIMITED_JA = '無制限', STATUS_JA = { ACTIVE: '有効', PAUSED: '一時停止', CANCELLED: 'キャンセル' };
-const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'sotaiRecord', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff', 'markAcquisitions']);
+const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff', 'markAcquisitions']);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)`,
@@ -355,40 +350,6 @@ async function recordAcquisition(env, token, id, qty, unit, at) {
   await run(env, 'INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)', uuid(), r.id, qty, unit, when.toISOString(), r.feePct);
   return true;
 }
-// ---------- employee site (no sign-in): list wanted cards and record purchases ----------
-// Requests that can take cards now: active partner, state Collecting, not the test partner.
-async function sotaiRequests(env) {
-  return (await requestData(env, { admin: true }, null)).filter(r => r.status === 'Collecting' && r.eligible && !r.test && r.current != null);
-}
-async function sotaiList(env) {
-  const by = new Map();
-  for (const r of await sotaiRequests(env)) {
-    let c = by.get(r.cardId); if (!c) by.set(r.cardId, c = { id: r.cardId, name: r.name, number: r.number, set: r.set, image: r.image, rarity: r.rarity, need: 0, unlimited: 0, partners: 0, buyCap: 0, oldest: r.created });
-    if (r.remaining === 'UNLIMITED') c.unlimited++; else c.need += r.remaining;
-    c.partners++; c.buyCap = c.buyCap === null || r.buyCap == null ? null : Math.max(c.buyCap, r.buyCap);
-    if (r.created < c.oldest) c.oldest = r.created;
-  }
-  return [...by.values()].sort((a, b) => (b.unlimited ? 1 : 0) - (a.unlimited ? 1 : 0) || b.need - a.need || a.name.localeCompare(b.name, 'ja'));
-}
-// Add 確保 records for a card, oldest request first. Limited requests are filled first; leftovers go to the oldest unlimited request.
-async function sotaiRecord(env, req, cardId, qty) {
-  cardId = String(cardId || ''); if (!/^[\w-]{1,80}$/.test(cardId)) fail('Invalid request.');
-  qty = posInt(qty, STAFF_QTY_MAX);
-  const ip = ipBucket(req.ip), key = 'sotai:' + ip, now = Date.now();
-  const f = await first(env, 'SELECT n FROM fails WHERE key=? AND expires_at>?', key, now);
-  if ((f?.n || 0) >= STAFF_RECORD_LIMIT) fail('Try again later.');
-  const rows = (await sotaiRequests(env)).filter(r => r.cardId === cardId);
-  if (!rows.length) fail('Request is not active.');
-  let left = qty; const plan = [];
-  for (const r of rows) { if (left <= 0) break; if (r.remaining === 'UNLIMITED') continue; const n = Math.min(left, r.remaining); if (n > 0) { plan.push([r, n]); left -= n } }
-  if (left > 0) { const u = rows.find(r => r.remaining === 'UNLIMITED'); if (!u) fail('Quantity exceeds request.'); plan.push([u, left]); left = 0 }
-  for (const [r] of plan) if (r.max != null && r.current > r.max) fail('Price exceeds maximum.');
-  const at = nowIso();
-  await env.DB.batch([
-    env.DB.prepare('INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN fails.expires_at>? THEN fails.n+1 ELSE 1 END, expires_at=CASE WHEN fails.expires_at>? THEN fails.expires_at ELSE excluded.expires_at END').bind(key, now + 600000, now, now),
-    ...plan.map(([r, n]) => env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(uuid(), r.id, n, r.current, at, r.feePct))]);
-  return { name: rows[0].name, qty, parts: plan.map(([r, n]) => ({ partner: r.partnerName, qty: n })) };
-}
 // Settlement (精算) happens about weekly and hand-over (受け渡し) monthly; each record is checked off separately.
 async function markAcquisitions(env, token, ids, field, on) {
   await auth(env, token, true);
@@ -729,7 +690,6 @@ const ACTIONS = {
   login: [2, (env, ctx, req, a) => login(env, req, ...a)], logout: [1, (env, ctx, req, a) => logout(env, ...a)],
   bootstrap: [1, (env, ctx, req, a) => bootstrap(env, ctx, ...a)], getPrices: [2, (env, ctx, req, a) => getPrices(env, a[0])],
   submitRequests: [2, (env, ctx, req, a) => submitRequests(env, ...a)], listRequests: [1, (env, ctx, req, a) => listRequests(env, ctx, ...a)],
-  sotaiList: [0, (env) => sotaiList(env)], sotaiRecord: [2, (env, ctx, req, a) => sotaiRecord(env, req, ...a)],
   updateRequest: [5, (env, ctx, req, a) => updateRequest(env, ...a)], recordAcquisition: [4, (env, ctx, req, a) => recordAcquisition(env, ...a)],
   markAcquisitions: [4, (env, ctx, req, a) => markAcquisitions(env, ...a)], deleteAcquisition: [2, (env, ctx, req, a) => deleteAcquisition(env, ...a)], listPartners: [1, (env, ctx, req, a) => listPartners(env, ...a)],
   savePartner: [2, (env, ctx, req, a) => savePartner(env, ...a)], getFavorites: [1, (env, ctx, req, a) => getFavorites(env, ...a)],
@@ -745,13 +705,12 @@ const ACTIONS = {
   applySignup: [1, (env, ctx, req, a) => applySignup(env, req, ...a)], signupCount: [1, (env, ctx, req, a) => signupCount(env, ...a)], listSignups: [1, (env, ctx, req, a) => listSignups(env, ...a)], decideSignup: [3, (env, ctx, req, a) => decideSignup(env, ...a)], listStaff: [1, (env, ctx, req, a) => listStaff(env, ...a)], setStaff: [3, (env, ctx, req, a) => setStaff(env, ...a)],
   filterOptions: [1, (env, ctx, req, a) => filterOptions(env, ...a)], filterCount: [2, (env, ctx, req, a) => filterCount(env, ...a)]
 };
-function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN || origin === STAFF_ORIGIN) { h['Access-Control-Allow-Origin'] = origin; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
+function corsHeaders(origin) { const h = { 'X-Content-Type-Options': 'nosniff', Vary: 'Origin' }; if (origin === ORIGIN) { h['Access-Control-Allow-Origin'] = ORIGIN; h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'; h['Access-Control-Allow-Headers'] = 'Content-Type'; h['Access-Control-Expose-Headers'] = 'ETag'; h['Access-Control-Max-Age'] = '600' } return h }
 const json = (origin, obj, status = 200) => new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status, headers: { ...corsHeaders(origin), 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' } });
 async function boundedText(request, limit) { if (Number(request.headers.get('Content-Length') || 0) > limit) throw Error('size'); const t = await request.text(); if (t.length > limit) throw Error('size'); return t }
 async function handleRpc(request, env, ctx, origin) {
-  if (origin !== ORIGIN && origin !== STAFF_ORIGIN) return json(origin, { ok: false, error: 'Origin not allowed.' }, 403);
+  if (origin !== ORIGIN) return json(origin, { ok: false, error: 'Origin not allowed.' }, 403);
   let body; try { body = JSON.parse(await boundedText(request, 140000)); if (!body || typeof body.action !== 'string' || !Object.prototype.hasOwnProperty.call(ACTIONS, body.action) || !Array.isArray(body.args)) throw Error('invalid') } catch { return json(origin, { ok: false, error: 'Invalid request.' }, 400) }
-  if (origin === STAFF_ORIGIN && !STAFF_ACTIONS.has(body.action)) return json(origin, { ok: false, error: 'Origin not allowed.' }, 403);
   const [arity, fn] = ACTIONS[body.action];
   if (body.args.length !== arity && !(body.action === 'recordAcquisition' && body.args.length === 5)) return json(origin, { ok: false, error: 'Invalid request.' });
   try {
