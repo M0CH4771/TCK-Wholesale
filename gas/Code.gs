@@ -506,7 +506,7 @@ function ensurePushed_(){
   try{pushCatalog_(catalogSnapshot_(),false);if(P.getProperty('wholesale_catalog_error'))reportMeta_({catalog_error:JSON.parse(P.getProperty('wholesale_catalog_error'))})}
   catch(err){console.error('Catalog push failed: '+err);reportMeta_({catalog_error:{at:new Date().toISOString(),message:('Cloudflareへの送信に失敗: '+String(err?.message||err)).slice(0,300)}})}
 }
-// Copy the Worker's data into 取引先 / 発注依頼 / 確保記録, then rewrite 集荷リスト and TCK買取管理「卸依頼（自動）」.
+// Copy the Worker's data into 取引先 / 発注依頼 / 確保記録, then rewrite 集荷リスト and 買取管理スプレッドシート「卸依頼（自動）」.
 function mirror_(){
   const d=workerFetch_('/sync/dump','get'),date=v=>v?new Date(v):'';
   lock_(()=>{
