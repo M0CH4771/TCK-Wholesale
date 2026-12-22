@@ -5,7 +5,7 @@
 const ORIGIN = 'https://m0ch4771.github.io';
 // The employee buyback site (no sign-in) may call only these two actions: list wanted cards and record 素体 purchases.
 const STAFF_ORIGIN = 'https://mocha0908.github.io';
-const STAFF_ACTIONS = new Set(['sotaiList', 'sotaiRecord']);
+const STAFF_ACTIONS = new Set(['sotaiList', 'sotaiRecord', 'deskList', 'deskRecord','deskStatus']);
 const STAFF_RECORD_LIMIT = 60; // records per IP per 10 minutes
 const STAFF_QTY_MAX = 100; // cards per record
 const DEFAULT_FEE_PCT = 3;
@@ -15,6 +15,9 @@ const UNLIMITED_JA = '無制限', STATUS_JA = { ACTIVE: '有効', PAUSED: '一�
 const MUTATIONS = new Set(['submitRequests', 'updateRequest', 'recordAcquisition', 'deleteAcquisition', 'sotaiRecord', 'savePartner', 'raiseMax', 'saveSettings', 'adjustRates', 'decideSignup', 'setStaff', 'markAcquisitions']);
 
 const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS staff_receipts(id TEXT PRIMARY KEY, fp TEXT NOT NULL, reply TEXT NOT NULL, created TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS staff_sheet_ops(id TEXT PRIMARY KEY, fp TEXT NOT NULL, started INTEGER NOT NULL, state TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS staff_guard(ok INTEGER NOT NULL CHECK(ok=1))',
   `CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)`,
   `CREATE TABLE IF NOT EXISTS blobs(key TEXT PRIMARY KEY, value TEXT)`,
   `CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY, name TEXT, number TEXT, set_code TEXT, rarity TEXT, image TEXT, base INTEGER, removed INTEGER NOT NULL DEFAULT 0)`,
@@ -175,7 +178,7 @@ async function auth(env, token, admin = false) {
   const m = await getMeta(env, ['admin_id', 'admin_hash']), adminId = /^[a-z0-9_-]{1,40}$/.test(m.admin_id || '') ? m.admin_id : 'admin';
   if (s.account === adminId) {
     if (!eq(s.credential, m.admin_hash)) { await run(env, 'DELETE FROM sessions WHERE key=?', key); fail('Sign in again.') }
-    return { id: adminId, admin: true, owner: true };
+    return { id: adminId, admin: true, owner: true, deskManager:true };
   }
   const p = await first(env, 'SELECT * FROM partners WHERE id=? AND active=1', s.account);
   if (!p) {
@@ -345,6 +348,7 @@ async function raiseMax(env, ctx, token, ids, how) {
   if (stmts.length) await env.DB.batch(stmts);
   return stmts.length;
 }
+function guardInteractive(env,id,n){return env.DB.prepare("INSERT INTO staff_guard(ok) SELECT COALESCE((SELECT CASE WHEN r.status='ACTIVE' AND (r.quantity IS NULL OR r.quantity-COALESCE((SELECT SUM(qty) FROM acquisitions WHERE request_id=r.id),0)>=?2) THEN 1 ELSE 0 END FROM requests r WHERE id=?1),0)").bind(id,n)}
 async function recordAcquisition(env, token, id, qty, unit, at) {
   await auth(env, token, true); qty = posInt(qty, 1000000); unit = posInt(unit);
   const when = at ? new Date(at) : new Date(); if (isNaN(when)) fail('Invalid request.');
@@ -352,7 +356,7 @@ async function recordAcquisition(env, token, id, qty, unit, at) {
   if (!r || r.rawStatus !== 'ACTIVE') fail('Request is not active.');
   if (r.remaining !== 'UNLIMITED' && qty > r.remaining) fail('Quantity exceeds request.');
   if (unit > effectiveMax(r.maxSpec, r.current)) fail('Price exceeds maximum.');
-  await run(env, 'INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)', uuid(), r.id, qty, unit, when.toISOString(), r.feePct);
+  await env.DB.batch([guardInteractive(env,r.id,qty),env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(uuid(),r.id,qty,unit,when.toISOString(),r.feePct),env.DB.prepare('DELETE FROM staff_guard')]);
   return true;
 }
 // ---------- employee site (no sign-in): list wanted cards and record purchases ----------
@@ -386,8 +390,9 @@ async function sotaiRecord(env, req, cardId, qty) {
   const at = nowIso();
   await env.DB.batch([
     env.DB.prepare('INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN fails.expires_at>? THEN fails.n+1 ELSE 1 END, expires_at=CASE WHEN fails.expires_at>? THEN fails.expires_at ELSE excluded.expires_at END').bind(key, now + 600000, now, now),
+    ...plan.map(([r, n]) => guardInteractive(env,r.id,n)),env.DB.prepare('DELETE FROM staff_guard'),
     ...plan.map(([r, n]) => env.DB.prepare('INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)').bind(uuid(), r.id, n, r.current, at, r.feePct))]);
-  return { name: rows[0].name, qty, parts: plan.map(([r, n]) => ({ partner: r.partnerName, qty: n })) };
+  return { name: rows[0].name, qty, parts: await Promise.all(plan.map(async ([r, n]) => ({ partner: 'Wholesale '+(await deskId('d',['raw',r.partner])).slice(1,7).toUpperCase(), qty: n }))) };
 }
 // Settlement (精算) happens about weekly and hand-over (受け渡し) monthly; each record is checked off separately.
 async function markAcquisitions(env, token, ids, field, on) {
@@ -514,7 +519,7 @@ async function applySignup(env, req, input) {
   await run(env, 'INSERT INTO signups(id,kind,name,hash,contact,note,created_at) VALUES(?,?,?,?,?,?,?)', id, kind, name, await hmac(m.pepper, id + '\n' + pass), contact, note, nowIso());
   return true;
 }
-async function signupCount(env, token) { const u = await auth(env, token, true); return { owner: u.owner, count: u.owner ? (await first(env, 'SELECT COUNT(*) n FROM signups')).n : 0 } }
+async function signupCount(env, token) { const u = await auth(env, token, true); return { owner: u.owner, deskManager:!!u.deskManager, count: u.owner ? (await first(env, 'SELECT COUNT(*) n FROM signups')).n : 0 } }
 async function listSignups(env, token) { await owner(env, token); return (await all(env, 'SELECT id, kind, name, contact, note, created_at FROM signups ORDER BY created_at')).map(r => ({ id: r.id, kind: r.kind, name: r.name, contact: r.contact, note: r.note || '', at: r.created_at })) }
 async function decideSignup(env, token, id, decision) {
   await owner(env, token);
@@ -725,7 +730,98 @@ async function syncImport(env, kind, body) {
 }
 
 // ---------- HTTP ----------
+
+// Public staff-desk actions intentionally publish only the purchase-side fields.
+// No environment config, contract price, account ID, contact or receipt log is returned.
+const deskId = async (prefix, s) => prefix + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify(s))))).slice(0,20).map(x=>x.toString(16).padStart(2,'0')).join('');
+const deskValidKey = s => typeof s==='string' && /^[a-f0-9-]{36}$/.test(s);
+const deskFail = () => fail('Request is not active.');
+const deskNum = n => Number.isSafeInteger(n) && n>0 && n<=1000000000;
+const deskNorm = s => String(s||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+function deskRulesParse(raw){try { const a=JSON.parse(raw||'{}');return a && typeof a==='object' && !Array.isArray(a)?a:{} } catch {return {}}}
+async function deskSettings(env){return deskRulesParse((await first(env,"SELECT value FROM meta WHERE key='staff_routing_v1'"))?.value)}
+async function deskOwner(env,tok){const u=await auth(env,tok,true);if(!u.deskManager)fail('Owner access required.');return u}
+async function deskSet(env,tok,key,dest,rank){await deskOwner(env,tok);if(env.STAFF_DESK_WRITES==='disabled')fail('Recording is not enabled.');if(typeof key!=='string'||!(key==='*'||/^p[0-9a-f]{40}$/.test(key))||!/^d[0-9a-f]{40}$/.test(dest)||!(rank===null||Number.isInteger(rank)&&rank>=1&&rank<=999))fail('Invalid request.');
+ const k=key+':'+dest;await run(env,"INSERT INTO meta(key,value) VALUES('staff_routing_v1',json_object(?1,?2)) ON CONFLICT(key) DO UPDATE SET value=json_patch(COALESCE(meta.value,'{}'),json_object(?1,?2))",k,rank);return true}
+async function deskSheet(env,action,args){let v;try{v=await callGas(env,action,args,19000)}catch{throw Error('sheet unavailable')}if(!v?.ok||v.result==null){if(v?.error==='STALE')deskFail();if(v?.error==='CAP')fail('Quantity exceeds request.');throw Error('sheet unavailable')}return v.result}
+async function deskOffers(env){
+ const writeEnabled=env.STAFF_DESK_WRITES!=='disabled';
+ const [raw,rules,ext]=await Promise.all([sotaiRequests(env),deskSettings(env),deskSheet(env,'employeeSheetList',[]).catch(()=>null)]);
+ let publicNames={};try{publicNames=JSON.parse(env.STAFF_PUBLIC_LABELS||'{}')||{}}catch{};const rawLabel=async id=>{const k=await deskId('d',['raw',id]),alias=publicNames[k];return typeof alias==='string'&&alias.length>=1&&alias.length<=40?alias:(rawPartners.size===1?'Wholesale':'Wholesale '+k.slice(1,7).toUpperCase())};
+ const rawPartners=new Set(raw.map(r=>r.partner));const options=await Promise.all(raw.map(async r=>({sku:await deskId('p',['素体',r.cardId]),dest:await deskId('d',['raw',r.partner]),src:'raw',target:r,category:'素体',name:r.name,number:r.number||'',set:r.set||'',image:r.image||'',label:await rawLabel(r.partner),cap:r.buyCap??null,unit:r.base,remain:r.remaining==='UNLIMITED'?null:r.remaining})));
+ for(const x of (Array.isArray(ext)?ext:[])){
+  if(!x||typeof x.id!=='string'||!['PSA','BOX','素体'].includes(x.category)||!deskNum(x.unit)||!Number.isSafeInteger(x.remain)||x.remain<1||!x.source||!x.name||!x.signature)continue;
+  options.push({sku:await deskId('p',[x.category,x.productKey]),dest:await deskId('d',['sheet',x.source]),src:'sheet',target:x,category:x.category,name:x.name,number:x.number||'',set:'',image:'',label:x.label,cap:x.unit,unit:x.unit,remain:x.remain});
+ }
+ const out=new Map();
+ for(const o of options){const k=JSON.stringify([o.sku,o.dest,o.unit,o.cap]);let g=out.get(k);
+  if(!g){g={...o,alloc:[],remain:0,rawOrder:0};delete g.target;out.set(k,g)}
+  g.alloc.push(o.target);g.remain=(g.remain===null||o.remain===null)?null:g.remain+o.remain;
+  g.writeEnabled=writeEnabled;g.rank=rules[o.sku+':'+o.dest]??rules['*:'+o.dest]??100;
+ }
+ for(const g of out.values()){
+  if(g.src==='raw'){
+   g.multiPrice=g.alloc.some(r=>r.base!==g.unit||r.buyCap!==g.cap);g.alloc.sort((a,b)=>Number(a.remaining==='UNLIMITED')-Number(b.remaining==='UNLIMITED')||String(a.created).localeCompare(String(b.created))||a.id.localeCompare(b.id));
+   g.version=await deskId('v',g.alloc.map(r=>[r.id,r.remaining,r.current,r.buyCap,r.updated,r.feePct]));
+  }else{
+   g.alloc.sort((a,b)=>a.order-b.order);
+   // Source rows with different daily units must never be silently combined.
+   g.multiPrice=g.alloc.some(r=>r.unit!==g.unit);g.version=await deskId('v',g.alloc.map(r=>[r.id,r.signature]));
+  }
+ }
+ return {offers:[...out.values()],sheetAvailable:Array.isArray(ext)};
+}
+function deskPublic(o){return {sku:o.sku,dest:o.dest,source:o.src,category:o.category,name:o.name,number:o.number,set:o.set,image:o.image,label:o.label,cap:o.cap,unit:o.unit,remain:o.remain,rank:o.rank,version:o.version,writable:o.writeEnabled===true&&!o.multiPrice&&(o.src==='raw'||o.alloc.every(r=>r.writable))}}
+async function deskList(env){const d=await deskOffers(env);return {items:d.offers.map(deskPublic).sort((a,b)=>a.name.localeCompare(b.name,'ja')||a.rank-b.rank||a.label.localeCompare(b.label,'ja')),sheetAvailable:d.sheetAvailable}}
+async function deskRawRecord(env,req,offer,x,ipKey,fp){
+ const at=nowIso(), now=Date.now(), q=offer.alloc;let left=x.qty;const plan=[];
+ for(const r of q){if(!left)break;const n=r.remaining==='UNLIMITED'?left:Math.min(r.remaining,left);if(n<1)continue;if(r.max!=null&&r.current>r.max)fail('Price exceeds maximum.');plan.push([r,n]);left-=n}
+ if(left)fail('Quantity exceeds request.');
+ const st=(s,...v)=>env.DB.prepare(s).bind(...v), reply={qty:x.qty,unit:x.unit,receipt:x.key,status:"applied"};
+ const batch=[st("INSERT INTO staff_receipts(id,fp,reply,created) VALUES(?,?,?,?)",x.key,fp,JSON.stringify(reply),at),
+ st("INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN expires_at>? THEN n+1 ELSE 1 END,expires_at=CASE WHEN expires_at>? THEN expires_at ELSE excluded.expires_at END",ipKey,now+600000,now,now),
+ st("INSERT INTO staff_guard(ok) SELECT CASE WHEN n<=? THEN 1 ELSE 0 END FROM fails WHERE key=?",STAFF_RECORD_LIMIT,ipKey)];
+ for(const [r,n] of plan){
+  batch.push(st(`INSERT INTO staff_guard(ok) SELECT COALESCE((SELECT CASE WHEN r.status='ACTIVE' AND r.card_id=?2 AND r.updated_at IS ?3 AND p.active=1 AND c.removed=0 AND c.base=?4 AND p.rates=?5 AND COALESCE(p.fee_pct,?)=?7 AND (r.quantity IS NULL OR r.quantity-COALESCE((SELECT SUM(qty) FROM acquisitions WHERE request_id=r.id),0)>=?8) THEN 1 ELSE 0 END FROM requests r JOIN cards c ON c.id=r.card_id JOIN partners p ON p.id=r.partner_id WHERE r.id=?1),0)`,r.id,r.cardId,r.updated,r.base,formatRates(r.rates),DEFAULT_FEE_PCT,r.feePct,n));
+  batch.push(st("INSERT INTO acquisitions(id,request_id,qty,unit,at,fee_pct) VALUES(?,?,?,?,?,?)",uuid(),r.id,n,r.current,at,r.feePct));
+ }
+ batch.push(st("DELETE FROM staff_guard"));try{await env.DB.batch(batch)}catch{
+  const saved=await first(env,"SELECT fp,reply FROM staff_receipts WHERE id=?",x.key);if(saved&&saved.fp===fp)return JSON.parse(saved.reply);
+  if((await first(env,"SELECT n FROM fails WHERE key=? AND expires_at>?",ipKey,now))?.n>=STAFF_RECORD_LIMIT)fail('Try again later.');deskFail();
+ }
+ return reply;
+}
+async function deskKnownSheet(env,x,fp){
+ const seen=await first(env,'SELECT fp,started,state FROM staff_sheet_ops WHERE id=?',x.key);
+ if(!seen)return null;if(seen.fp!==fp)fail('Invalid request.');
+ const r=await deskSheet(env,'employeeSheetReceipt',[x.key,fp]);if(r.found)return {receipt:x.key,qty:r.qty,unit:r.unit,status:r.status};
+ return {receipt:x.key,qty:x.qty,unit:x.unit,status:seen.state==='rejected'?'rejected':Date.now()-seen.started>120000?'review':'pending'};
+}
+async function deskRecord(env,req,x){
+ if(env.STAFF_DESK_WRITES==='disabled')fail('Recording is not enabled.');
+ if(!x||typeof x!=='object'||!deskValidKey(x.key)||!/^p[0-9a-f]{40}$/.test(x.sku)||!/^d[0-9a-f]{40}$/.test(x.dest)||!/^v[0-9a-f]{40}$/.test(x.version)||!deskNum(x.unit)||!Number.isInteger(x.qty)||x.qty<1||x.qty>STAFF_QTY_MAX)fail('Invalid request.');
+ const fp=await deskId('f',[x.sku,x.dest,x.version,x.unit,x.qty]);const saved=await first(env,'SELECT fp,reply FROM staff_receipts WHERE id=?',x.key);if(saved){if(saved.fp!==fp)fail('Invalid request.');return JSON.parse(saved.reply)}
+ const ipKey='desk:'+ipBucket(req.ip), now=Date.now();if((await first(env,"SELECT n FROM fails WHERE key=? AND expires_at>?",ipKey,now))?.n>=STAFF_RECORD_LIMIT)fail('Try again later.');
+ // Cross-service idempotency: the source receipt is authoritative after ambiguous network timeouts.
+ if(x.source==='sheet'){const known=await deskKnownSheet(env,x,fp);if(known)return known;const prev=await deskSheet(env,'employeeSheetReceipt',[x.key,fp]);if(prev.found)return {receipt:x.key,qty:prev.qty,unit:prev.unit,status:prev.status}}
+ const {offers}=await deskOffers(env);const o=offers.find(z=>z.sku===x.sku&&z.dest===x.dest&&z.version===x.version);
+ if(!o||o.version!==x.version||!deskPublic(o).writable||o.src!==x.source)deskFail();if(o.remain!==null&&x.qty>o.remain)fail('Quantity exceeds request.');
+ if(o.cap!=null&&x.unit>o.cap||x.unit>o.unit)fail('Price exceeds maximum.');if(o.src==='sheet'&&x.unit!==o.unit)fail('Price must match the source.');
+ if(o.src==='raw')return deskRawRecord(env,req,o,x,ipKey,fp);
+ // Do not charge writes to the real sheet for validation; the source performs its own atomic commit and readback.
+ await run(env,"INSERT INTO fails(key,n,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN expires_at>? THEN n+1 ELSE 1 END,expires_at=CASE WHEN expires_at>? THEN expires_at ELSE excluded.expires_at END",ipKey,now+600000,now,now);
+ if((await first(env,'SELECT n FROM fails WHERE key=?',ipKey))?.n>STAFF_RECORD_LIMIT)fail('Try again later.');
+ const claimed=await first(env,"INSERT INTO staff_sheet_ops(id,fp,started,state) VALUES(?,?,?,'sending') ON CONFLICT(id) DO NOTHING RETURNING id",x.key,fp,now);if(!claimed)return await deskKnownSheet(env,x,fp);
+ let ack;try{ack=await deskSheet(env,'employeeSheetRecord',[{key:x.key,fp,qty:x.qty,unit:x.unit,rows:o.alloc.map(r=>({id:r.id,source:r.source,signature:r.signature}))}])}catch(e){if(['Quantity exceeds request.','Request is not active.','Invalid request.'].includes(e.message)){await run(env,"UPDATE staff_sheet_ops SET state='rejected' WHERE id=? AND fp=?",x.key,fp);throw e}return {receipt:x.key,qty:x.qty,unit:x.unit,status:'review'}}
+ if(ack.receipt!==x.key||ack.qty!==x.qty||ack.unit!==x.unit)throw Error('receipt mismatch');
+ if(ack.status!=='applied'){if(!['pending','review'].includes(ack.status))throw Error('unknown receipt status');return ack;}
+ await run(env,"INSERT OR IGNORE INTO staff_receipts(id,fp,reply,created) VALUES(?,?,?,?)",x.key,fp,JSON.stringify(ack),nowIso());return ack;
+}
+
 const ACTIONS = {
+  deskStatus:[1,async(env,ctx,req,a)=>{const x=a[0]||{};if(!deskValidKey(x.key)||!['sheet','raw'].includes(x.source))fail('Invalid request.');const fp=await deskId('f',[x.sku,x.dest,x.version,x.unit,x.qty]);const saved=await first(env,'SELECT fp,reply FROM staff_receipts WHERE id=?',x.key);if(saved){if(saved.fp!==fp)fail('Invalid request.');return {...JSON.parse(saved.reply),status:'applied'}}if(x.source==='sheet'){const known=await deskKnownSheet(env,x,fp);if(known)return known;const r=await deskSheet(env,'employeeSheetReceipt',[x.key,fp]);if(r.found)return r}return {status:'not-found'}}],
+  deskList: [0,env=>deskList(env)], deskRecord:[1,(env,ctx,req,a)=>deskRecord(env,req,...a)],
+  deskRules:[1,async(env,ctx,req,a)=>{await deskOwner(env,a[0]);return {catalog:await deskList(env),rules:await deskSettings(env)}}], deskSetRank:[4,(env,ctx,req,a)=>deskSet(env,...a)],
   login: [2, (env, ctx, req, a) => login(env, req, ...a)], logout: [1, (env, ctx, req, a) => logout(env, ...a)],
   bootstrap: [1, (env, ctx, req, a) => bootstrap(env, ctx, ...a)], getPrices: [2, (env, ctx, req, a) => getPrices(env, a[0])],
   submitRequests: [2, (env, ctx, req, a) => submitRequests(env, ...a)], listRequests: [1, (env, ctx, req, a) => listRequests(env, ctx, ...a)],
@@ -757,7 +853,7 @@ async function handleRpc(request, env, ctx, origin) {
   try {
     await ensureSchema(env);
     const result = await fn(env, ctx, { ip: request.headers.get('CF-Connecting-IP') || '' }, body.args);
-    if (MUTATIONS.has(body.action)) ctx.waitUntil(mirror(env));
+    if (MUTATIONS.has(body.action) || body.action==='deskRecord' && body.args[0]?.source==='raw') ctx.waitUntil(mirror(env));
     if (result && result[RAW]) return json(origin, '{"ok":true,"result":' + result[RAW] + '}');
     return json(origin, { ok: true, result: result === undefined ? null : result });
   } catch (err) {
