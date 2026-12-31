@@ -208,3 +208,5 @@ main:has(.lt){max-width:1440px}
   #view label.date-field{display:block;font-weight:bold;font-size:12px}
   #view label.date-field input{margin-top:4px}
 }
+
+.login{width:min(100%,430px);border-radius:6px;box-shadow:none}.login :where(input,select,button){min-height:44px}.login form>button[type=submit]{width:100%;min-height:48px}.login-guide :where(a,button){display:inline-flex;align-items:center;min-height:44px;color:#9c3819;font-weight:700;text-decoration:underline;text-underline-offset:3px}:where(a,button,input,select,summary):focus-visible{outline:3px solid #9c3819;outline-offset:3px}@media(max-width:650px){.login{margin:24px auto;padding:16px}.login :where(input,select){font-size:16px}.login-guide{line-height:1.6}}@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
